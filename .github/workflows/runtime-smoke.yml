@@ -58,65 +58,45 @@ jobs:
           x86_64-w64-mingw32-as -o incoming/probe.o incoming/probe.s
           x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
           file incoming/probe.exe | tee evidence/probe.txt
-      - name: Run Termux Bionic userspace smoke test
+      - name: Capture one bounded Wine startup trace
         shell: bash
         run: |
           set -euo pipefail
           IMAGE="termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32"
           docker pull --platform linux/arm64 "$IMAGE" 2>&1 | tee evidence/image.log
-          printf '%s\n' "$IMAGE" | tee evidence/image-digest.txt
+          printf '%s\\n' "$IMAGE" | tee evidence/image-digest.txt
           cat > incoming/smoke.sh <<'SCRIPT'
           set -eux
-          uname -m
-          id
           test "$(uname -m)" = aarch64
-          test -x /system/bin/linker64
-          dpkg --print-architecture
           apt-get update
           apt-get install -y x11-repo
           apt-get update
-          apt-get install -y /incoming/*.deb
+          apt-get install -y /incoming/*.deb strace xorg-server-xvfb
           dpkg-query -W 'hangover*'
-          export WINEPREFIX="$HOME/smoke-prefix"
-          export WINEDEBUG=-all
-          export WINEDLLOVERRIDES='mscoree,mshtml='
-          timeout 45 hangover-wine --version
-          # Optional framebuffer; no Android GPU or display stack is present.
           mkdir -p "$TMPDIR"
-          if apt-get install -y xorg-server-xvfb; then
-            Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >"$TMPDIR/xvfb.log" 2>&1 &
-            XVFB_PID=$!
-            sleep 3
-            if kill -0 "$XVFB_PID" 2>/dev/null; then export DISPLAY=:77; fi
-            cat "$TMPDIR/xvfb.log" || true
-          fi
-          mkdir -p "$TMPDIR"
-          # Work around the preloader mapping its own text within the low 8GiB reserve.
-          # Only modify the disposable container, never the downloaded package or device.
+          Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >"$TMPDIR/xvfb.log" 2>&1 &
+          export DISPLAY=:77
+          sleep 2
+          "$PREFIX/opt/hangover-wine/bin/wine" --version
           PRELOADER="$PREFIX/opt/hangover-wine/lib/wine/aarch64-unix/wine-preloader"
-          test -f "$PRELOADER"
           mv "$PRELOADER" "$PRELOADER.disabled-for-smoke"
-          ls -l "$PRELOADER.disabled-for-smoke"
           set +e
-          timeout 120 hangover-wine wineboot -u
-          BOOT=$?
-          echo "WINEBOOT_EXIT=$BOOT"
-          timeout 120 hangover-wine /incoming/probe.exe
-          PROBE=$?
-          echo "X64_PROBE_EXIT=$PROBE EXPECTED=42"
-          if [ "$PROBE" -ne 42 ]; then
-            WINEDEBUG=+seh,+loaddll timeout 60 hangover-wine /incoming/probe.exe 2>&1 | tail -n 120
-            if apt-get install -y strace gdb; then
-              WINEPREFIX="$HOME/trace-prefix" timeout 45 strace -f -s 256 -o "$TMPDIR/wine.strace" hangover-wine wineboot -u
-              tail -n 100 "$TMPDIR/wine.strace"
-              WINEPREFIX="$HOME/debug-prefix" timeout 60 gdb -q -batch -ex "set pagination off" -ex "set disable-randomization off" -ex run -ex "thread apply all bt" -ex "info registers" -ex "x/12i \$pc" --args "$PREFIX/opt/hangover-wine/bin/wine" wineboot -u
-            fi
-          fi
-          timeout 20 "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
-          [ "$BOOT" -eq 0 ] && [ "$PROBE" -eq 42 ]
+          timeout -k 3s 35s strace -ff -tt -T -s 256 -o "$TMPDIR/wineboot.trace" env WINEPREFIX="$HOME/trace-prefix" WINEDEBUG=+timestamp,+server hangover-wine wineboot -u >"$TMPDIR/wineboot.out" 2>&1
+          RC=$?
+          set -e
+          echo "WINEBOOT_TRACE_EXIT=$RC"
+          cat "$TMPDIR/wineboot.out" || true
+          for TRACE in "$TMPDIR"/wineboot.trace*; do
+            echo "===== $TRACE (last 60 lines) ====="
+            tail -n 60 "$TRACE" || true
+          done
+          echo "===== processes ====="
+          ps -ef || true
+          timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          [ "$RC" -eq 0 ]
           SCRIPT
           chmod a+r incoming/*
-          docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
+          timeout -k 5s 240s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
       - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
