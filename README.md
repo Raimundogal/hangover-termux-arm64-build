@@ -1,2 +1,7 @@
-# hangover-termux-arm64-build
-Experimental open-source Hangover build recipe for Termux ARM64 using the official Termux package builder.
+# Hangover 12.0-rc3 for Termux ARM64 — experimental build recipe
+
+This standalone build recipe adapts the Termux upstream Hangover package at commit `737ee7771f3e85983cd8a5c04c594841955f842c` to Hangover 12.0-rc3. All sources are upstream open-source components. The workflow manually builds with the official Termux package-builder image pinned by digest and preserves build logs and statically verified packages. No runtime compatibility claim is made. Do not install on an existing Termux environment without independent runtime testing. Recipe retains the upstream license declaration and packaged copyright files. See the upstream repositories for their licenses: https://github.com/termux/termux-packages and https://github.com/AndreRH/hangover.
+
+The workflow requires GitHub Actions on a standard hosted Linux runner and is manually triggered. It is not intended for a self-hosted runner. The workflow has not yet been executed. It does not publish releases or modify other repositories.
+
+The `recipe/` scripts and patches derive from the Termux package recipe and are distributed under the package's LGPL 2.1 license according to [Termux's license for package patches](https://github.com/termux/termux-packages/blob/737ee7771f3e85983cd8a5c04c594841955f842c/LICENSE.md). See `COPYING.LIB`, `LICENSE-WINE` and `AUTHORS`. The changes adapt version, hashes and patch context and make build errors non-interactive.

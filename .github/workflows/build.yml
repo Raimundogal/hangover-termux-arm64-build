@@ -1,0 +1,71 @@
+name: Hangover 12.0-rc3 for Termux ARM64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hangover-termux-arm64
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+      TERMUX_COMMIT: 737ee7771f3e85983cd8a5c04c594841955f842c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare official Termux source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git init termux-packages
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TERMUX_COMMIT"
+          git -C termux-packages checkout --detach FETCH_HEAD
+          test "$(git -C termux-packages rev-parse HEAD)" = "$TERMUX_COMMIT"
+          cp -a recipe/. termux-packages/x11-packages/hangover-wine/
+          git -C termux-packages diff -- x11-packages/hangover-wine | tee evidence/recipe.diff
+          bash -n termux-packages/x11-packages/hangover-wine/build.sh
+          df -h .
+      - name: Make room in disposable hosted runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h .
+          if [ "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -lt 26 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+      - name: Build with official Termux container
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd termux-packages
+          docker pull "$TERMUX_BUILDER_IMAGE_NAME" 2>&1 | tee ../evidence/image.log || exit 1
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -i -j4 --library bionic hangover-wine 2>&1 | tee ../evidence/build.log
+      - name: Verify produced packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./verify-debs.sh termux-packages/output | tee evidence/verify.log
+          mkdir -p verified-debs
+          cp termux-packages/output/*.deb verified-debs/
+          (cd verified-debs && sha256sum ./*.deb > SHA256SUMS)
+      - name: Preserve build logs even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Preserve statically verified packages
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: termux-arm64-debs-runtime-untested
+          path: verified-debs/
+          retention-days: 7
+          if-no-files-found: error
