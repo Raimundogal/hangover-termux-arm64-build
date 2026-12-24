@@ -1,0 +1,114 @@
+name: Hangover 12.0-rc3 ARM64 Bionic runtime smoke
+on:
+  push:
+    paths:
+      - '.github/workflows/runtime-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-runtime-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Download exact compiled packages
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 51586852734
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Verify native ARM64 and exact package hashes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          uname -a | tee evidence/host.txt
+          test "$(uname -m)" = aarch64
+          cd incoming
+          sha256sum -c SHA256SUMS
+          cat <<'HASHES' | sha256sum -c - | tee ../evidence/hashes.txt
+          e295b26709d90e517a316af278843d5cafb36d72336b3be42fc42aab28f0953a  hangover-libarm64ecfex_12.0~rc3_aarch64.deb
+          04d23908dc807da76e0cb604c9a81bb01094031cc38d4d46484397022f802f9e  hangover-libwow64fex_12.0~rc3_aarch64.deb
+          8cde0e9129b80e9a549b895def325c64050f65130446fdbed6e95e84d5ea901f  hangover-wine_12.0~rc3_aarch64.deb
+          fdd2e1d2e84ffd3964a3767f99290fdd3d36208883894d3496053a0d58611b77  hangover-wowbox64_12.0~rc3_aarch64.deb
+          1f41c0758630f6914299422777be5bf75e4cff73381de50899b601594b16950a  hangover_12.0~rc3_aarch64.deb
+          HASHES
+      - name: Prepare independent x64 Windows executable
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
+          cat > incoming/probe.s <<'ASM'
+          .text
+          .global main
+          main:
+            subq $40, %rsp
+            movl $42, %ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          ASM
+          printf 'LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess\n' > incoming/kernel32.def
+          x86_64-w64-mingw32-dlltool -d incoming/kernel32.def -l incoming/kernel32.a
+          x86_64-w64-mingw32-as -o incoming/probe.o incoming/probe.s
+          x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
+          file incoming/probe.exe | tee evidence/probe.txt
+      - name: Run Termux Bionic userspace smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/arm64 termux/termux-docker:aarch64 2>&1 | tee evidence/image.log
+          IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' termux/termux-docker:aarch64)"
+          printf '%s\n' "$IMAGE" | tee evidence/image-digest.txt
+          cat > incoming/smoke.sh <<'SCRIPT'
+          set -eux
+          uname -m
+          id
+          test "$(uname -m)" = aarch64
+          test -x /system/bin/linker64
+          dpkg --print-architecture
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y /incoming/*.deb
+          dpkg-query -W 'hangover*'
+          export WINEPREFIX="$HOME/smoke-prefix"
+          export WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree,mshtml='
+          timeout 45 hangover-wine --version
+          # Optional framebuffer; no Android GPU or display stack is present.
+          if apt-get install -y xorg-server-xvfb; then
+            Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+            XVFB_PID=$!
+            sleep 3
+            if kill -0 "$XVFB_PID" 2>/dev/null; then export DISPLAY=:77; fi
+            cat /tmp/xvfb.log || true
+          fi
+          set +e
+          timeout 120 hangover-wine wineboot -u
+          BOOT=$?
+          echo "WINEBOOT_EXIT=$BOOT"
+          timeout 120 hangover-wine /incoming/probe.exe
+          PROBE=$?
+          echo "X64_PROBE_EXIT=$PROBE EXPECTED=42"
+          if [ "$PROBE" -ne 42 ]; then
+            WINEDEBUG=+seh,+loaddll timeout 60 hangover-wine /incoming/probe.exe 2>&1 | tail -n 120
+          fi
+          timeout 20 "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          [ "$BOOT" -eq 0 ] && [ "$PROBE" -eq 42 ]
+          SCRIPT
+          chmod a+r incoming/*
+          docker run --rm --platform linux/arm64 --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arm64-bionic-runtime-smoke-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
