@@ -91,6 +91,12 @@ jobs:
             cat "$TMPDIR/xvfb.log" || true
           fi
           mkdir -p "$TMPDIR"
+          # Work around the preloader mapping its own text within the low 8GiB reserve.
+          # Only modify the disposable container, never the downloaded package or device.
+          PRELOADER="$PREFIX/opt/hangover-wine/lib/wine/aarch64-unix/wine-preloader"
+          test -f "$PRELOADER"
+          mv "$PRELOADER" "$PRELOADER.disabled-for-smoke"
+          ls -l "$PRELOADER.disabled-for-smoke"
           set +e
           timeout 120 hangover-wine wineboot -u
           BOOT=$?
