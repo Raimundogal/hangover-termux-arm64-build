@@ -62,8 +62,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker pull --platform linux/arm64 termux/termux-docker:aarch64 2>&1 | tee evidence/image.log
-          IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' termux/termux-docker:aarch64)"
+          IMAGE="termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32"
+          docker pull --platform linux/arm64 "$IMAGE" 2>&1 | tee evidence/image.log
           printf '%s\n' "$IMAGE" | tee evidence/image-digest.txt
           cat > incoming/smoke.sh <<'SCRIPT'
           set -eux
@@ -82,13 +82,15 @@ jobs:
           export WINEDLLOVERRIDES='mscoree,mshtml='
           timeout 45 hangover-wine --version
           # Optional framebuffer; no Android GPU or display stack is present.
+          mkdir -p "$TMPDIR"
           if apt-get install -y xorg-server-xvfb; then
-            Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+            Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >"$TMPDIR/xvfb.log" 2>&1 &
             XVFB_PID=$!
             sleep 3
             if kill -0 "$XVFB_PID" 2>/dev/null; then export DISPLAY=:77; fi
-            cat /tmp/xvfb.log || true
+            cat "$TMPDIR/xvfb.log" || true
           fi
+          mkdir -p "$TMPDIR"
           set +e
           timeout 120 hangover-wine wineboot -u
           BOOT=$?
@@ -98,12 +100,17 @@ jobs:
           echo "X64_PROBE_EXIT=$PROBE EXPECTED=42"
           if [ "$PROBE" -ne 42 ]; then
             WINEDEBUG=+seh,+loaddll timeout 60 hangover-wine /incoming/probe.exe 2>&1 | tail -n 120
+            if apt-get install -y strace gdb; then
+              WINEPREFIX="$HOME/trace-prefix" timeout 45 strace -f -s 256 -o "$TMPDIR/wine.strace" hangover-wine wineboot -u
+              tail -n 100 "$TMPDIR/wine.strace"
+              WINEPREFIX="$HOME/debug-prefix" timeout 60 gdb -q -batch -ex "set pagination off" -ex "set disable-randomization off" -ex run -ex "thread apply all bt" -ex "info registers" -ex "x/12i \$pc" --args "$PREFIX/opt/hangover-wine/bin/wine" wineboot -u
+            fi
           fi
           timeout 20 "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
           [ "$BOOT" -eq 0 ] && [ "$PROBE" -eq 42 ]
           SCRIPT
           chmod a+r incoming/*
-          docker run --rm --platform linux/arm64 --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
+          docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
       - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
