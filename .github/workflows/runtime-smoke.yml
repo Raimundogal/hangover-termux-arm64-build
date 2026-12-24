@@ -81,12 +81,19 @@ jobs:
           PRELOADER="$PREFIX/opt/hangover-wine/lib/wine/aarch64-unix/wine-preloader"
           mv "$PRELOADER" "$PRELOADER.disabled-for-smoke"
           set +e
-          timeout -k 3s 35s strace -ff -tt -T -s 256 -o "$TMPDIR/wineboot.trace" env WINEPREFIX="$HOME/trace-prefix" WINEDEBUG=+timestamp,+server hangover-wine wineboot -u >"$TMPDIR/wineboot.out" 2>&1
+          timeout -k 2s 25s strace -ff -tt -T -s 256 -o "$TMPDIR/probe.trace" env WINEPREFIX="$HOME/probe-prefix" WINEDEBUG=+timestamp,+seh hangover-wine /incoming/probe.exe >"$TMPDIR/probe.out" 2>&1
+          PROBE_RC=$?
+          set -e
+          echo "X64_PROBE_TRACE_EXIT=$PROBE_RC (expected 42)"
+          cat "$TMPDIR/probe.out" || true
+          timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          set +e
+          timeout -k 2s 25s strace -ff -tt -T -s 256 -o "$TMPDIR/wineboot.trace" env WINEPREFIX="$HOME/trace-prefix" WINEDEBUG=+timestamp,+seh hangover-wine wineboot -u >"$TMPDIR/wineboot.out" 2>&1
           RC=$?
           set -e
           echo "WINEBOOT_TRACE_EXIT=$RC"
           cat "$TMPDIR/wineboot.out" || true
-          for TRACE in "$TMPDIR"/wineboot.trace*; do
+          for TRACE in "$TMPDIR"/probe.trace* "$TMPDIR"/wineboot.trace*; do
             echo "===== $TRACE (last 60 lines) ====="
             tail -n 60 "$TRACE" || true
           done
