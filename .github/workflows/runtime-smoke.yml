@@ -58,7 +58,7 @@ jobs:
           x86_64-w64-mingw32-as -o incoming/probe.o incoming/probe.s
           x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
           file incoming/probe.exe | tee evidence/probe.txt
-      - name: Capture one bounded Wine startup trace
+      - name: Trace explicit FEX x64 launch
         shell: bash
         run: |
           set -euo pipefail
@@ -81,29 +81,21 @@ jobs:
           PRELOADER="$PREFIX/opt/hangover-wine/lib/wine/aarch64-unix/wine-preloader"
           mv "$PRELOADER" "$PRELOADER.disabled-for-smoke"
           set +e
-          timeout -k 2s 25s strace -ff -tt -T -s 256 -o "$TMPDIR/probe.trace" env WINEPREFIX="$HOME/probe-prefix" WINEDEBUG=+timestamp,+seh hangover-wine /incoming/probe.exe >"$TMPDIR/probe.out" 2>&1
-          PROBE_RC=$?
-          set -e
-          echo "X64_PROBE_TRACE_EXIT=$PROBE_RC (expected 42)"
-          cat "$TMPDIR/probe.out" || true
-          timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
-          set +e
-          timeout -k 2s 25s strace -ff -tt -T -s 256 -o "$TMPDIR/wineboot.trace" env WINEPREFIX="$HOME/trace-prefix" WINEDEBUG=+timestamp,+seh hangover-wine wineboot -u >"$TMPDIR/wineboot.out" 2>&1
+          timeout -k 2s 15s strace -ff -tt -T -s 256 -o "$TMPDIR/fexprobe.trace" env WINEPREFIX="$HOME/fexprobe-prefix" WINEDEBUG=+timestamp,+seh,+loaddll HODLL64=libarm64ecfex.dll hangover-wine /incoming/probe.exe >"$TMPDIR/fexprobe.out" 2>&1
           RC=$?
           set -e
-          echo "WINEBOOT_TRACE_EXIT=$RC"
-          cat "$TMPDIR/wineboot.out" || true
-          for TRACE in "$TMPDIR"/probe.trace* "$TMPDIR"/wineboot.trace*; do
-            echo "===== $TRACE (last 60 lines) ====="
-            tail -n 60 "$TRACE" || true
+          echo "EXPLICIT_FEX_PROBE_EXIT=$RC (expected 42)"
+          cat "$TMPDIR/fexprobe.out" || true
+          for TRACE in "$TMPDIR"/fexprobe.trace*; do
+            echo "===== $TRACE (last 35 lines) ====="
+            tail -n 35 "$TRACE" || true
           done
-          echo "===== processes ====="
           ps -ef || true
           timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
-          [ "$RC" -eq 0 ]
+          [ "$RC" -eq 42 ]
           SCRIPT
           chmod a+r incoming/*
-          timeout -k 5s 240s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
+          timeout -k 5s 180s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
       - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
