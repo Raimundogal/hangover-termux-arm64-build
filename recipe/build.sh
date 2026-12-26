@@ -3,6 +3,7 @@ TERMUX_PKG_DESCRIPTION="A compatibility layer for running Windows programs (Hang
 TERMUX_PKG_LICENSE="LGPL-2.1"
 TERMUX_PKG_LICENSE_FILE="LICENSE, COPYING.LIB"
 TERMUX_PKG_MAINTAINER="@termux"
+# Hangover 11.16 with the requested upstream EGL opt-out patch (f322877cdd88ee77125042070e88d77eae9c9dfe).
 TERMUX_PKG_VERSION="11.16"
 TERMUX_PKG_SRCURL=(
 	"https://github.com/AndreRH/wine/archive/refs/tags/hangover-${TERMUX_PKG_VERSION/\~/-}.tar.gz"
