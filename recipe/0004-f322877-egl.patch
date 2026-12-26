@@ -1,0 +1,111 @@
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -3502,7 +3502,8 @@ static void display_funcs_init(void)
+ 
+     init_enabled_extensions();
+ 
+-    if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
++    if (!use_egl) WARN( "EGL is disabled, skipping initialization\n" );
++    else if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
+ 
+     if ((status = user_driver->pOpenGLInit( WINE_OPENGL_DRIVER_VERSION, &display_funcs, &driver_funcs )))
+         WARN( "Failed to initialize the driver OpenGL functions, status %#x\n", status );
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -167,6 +167,7 @@ static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ BOOL emulate_modeset = FALSE;
+ BOOL decorated_mode = TRUE;
++BOOL use_egl = TRUE;
+ UINT64 thunk_lock_callback = 0;
+ 
+ #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
+@@ -6087,6 +6088,8 @@ void sysparams_init(void)
+         grab_fullscreen = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "Decorated", buffer, sizeof(buffer) ))
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
++    if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
++        use_egl = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
+ 
+
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -162,6 +162,7 @@ extern void track_scroll_bar( HWND hwnd, int scrollbar, POINT pt );
+ extern UINT system_dpi;
+ extern BOOL emulate_modeset;
+ extern BOOL decorated_mode;
++extern BOOL use_egl;
+ extern UINT64 thunk_lock_callback;
+ extern HBRUSH get_55aa_brush(void);
+ extern DWORD get_dialog_base_units(void);
+
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -477,7 +477,7 @@ static struct glx_pixel_format *glx_pixel_format_from_format( int format )
+ 
+ BOOL visual_from_pixel_format( int format, XVisualInfo *visual )
+ {
+-    if (use_egl)
++    if (funcs->egl_handle)
+     {
+         EGLConfig config = egl_config_for_format( format );
+         XVisualInfo *visuals;
+@@ -565,7 +565,7 @@ UINT X11DRV_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs, c
+     }
+     funcs = opengl_funcs;
+ 
+-    if (use_egl && opengl_funcs->egl_handle)
++    if (opengl_funcs->egl_handle)
+     {
+         TRACE( "Using EGL OpenGL backend\n" );
+         x11drv_driver_funcs = **driver_funcs;
+@@ -577,8 +577,6 @@ UINT X11DRV_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs, c
+         return STATUS_SUCCESS;
+     }
+ 
+-    use_egl = FALSE;
+-
+     /* No need to load any other libraries as according to the ABI, libGL should be self-sufficient
+        and include all dependencies */
+     opengl_handle = dlopen( SONAME_LIBGL, RTLD_NOW | RTLD_GLOBAL );
+
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -482,7 +482,6 @@ extern BOOL keyboard_grabbed;
+ extern unsigned int screen_bpp;
+ extern BOOL usexrandr;
+ extern BOOL usexvidmode;
+-extern BOOL use_egl;
+ extern BOOL use_take_focus;
+ extern BOOL use_primary_selection;
+ extern BOOL use_system_cursors;
+
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -67,7 +67,6 @@ Window root_window;
+ BOOL usexvidmode = TRUE;
+ BOOL usexrandr = TRUE;
+ BOOL usexcomposite = TRUE;
+-BOOL use_egl = TRUE;
+ BOOL use_take_focus = TRUE;
+ BOOL use_primary_selection = FALSE;
+ BOOL use_system_cursors = TRUE;
+@@ -453,9 +452,6 @@ static void setup_options(void)
+     if (!get_config_key( hkey, appkey, "Managed", buffer, sizeof(buffer) ))
+         managed_mode = IS_OPTION_TRUE( buffer[0] );
+ 
+-    if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
+-        use_egl = IS_OPTION_TRUE( buffer[0] );
+-
+     if (!get_config_key( hkey, appkey, "UseXVidMode", buffer, sizeof(buffer) ))
+         usexvidmode = IS_OPTION_TRUE( buffer[0] );
+ 
