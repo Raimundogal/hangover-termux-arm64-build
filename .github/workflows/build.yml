@@ -1,5 +1,10 @@
-name: Hangover 12.0-rc3 for Termux ARM64
+name: Hangover 11.16 + f322 EGL patch for Termux ARM64
 on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - 'recipe/**'
   workflow_dispatch:
 permissions:
   contents: read
