@@ -58,7 +58,7 @@ jobs:
           x86_64-w64-mingw32-as -o incoming/probe.o incoming/probe.s
           x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
           file incoming/probe.exe | tee evidence/probe.txt
-      - name: Capture first Wine exception
+      - name: Attach debugger to spinning wineboot
         shell: bash
         run: |
           set -euo pipefail
@@ -71,7 +71,7 @@ jobs:
           apt-get update
           apt-get install -y x11-repo
           apt-get update
-          apt-get install -y /incoming/*.deb gdb xorg-server-xvfb
+          apt-get install -y /incoming/*.deb gdb procps xorg-server-xvfb
           dpkg-query -W 'hangover*'
           mkdir -p "$TMPDIR"
           Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >"$TMPDIR/xvfb.log" 2>&1 &
@@ -84,20 +84,36 @@ jobs:
           export WINEDEBUG=+timestamp,+seh,+loaddll
           export HODLL64=libarm64ecfex.dll
           set +e
-          timeout -k 2s 15s gdb -q -batch \
-            -ex 'set pagination off' \
-            -ex 'handle SIGSEGV stop print nopass' \
-            -ex 'handle SIGBUS stop print nopass' \
-            -ex run \
-            -ex 'thread apply all bt full' \
-            --args "$PREFIX/opt/hangover-wine/bin/wine" /incoming/probe.exe >"$TMPDIR/wineboot-gdb.out" 2>&1
+          timeout -k 2s 20s hangover-wine /incoming/probe.exe >"$TMPDIR/wine-launch.out" 2>&1 &
+          LAUNCH_PID=$!
+          WINEBOOT_PID=""
+          for _ in $(seq 1 12); do
+            WINEBOOT_PID=$(ps -ef | awk '/wineboot\.exe --init/ && !/awk/ {print $2; exit}')
+            if [ -n "$WINEBOOT_PID" ]; then break; fi
+            sleep 0.5
+          done
+          echo "WINEBOOT_PID=${WINEBOOT_PID:-not-found}"
+          if [ -n "$WINEBOOT_PID" ]; then
+            timeout -k 2s 10s gdb -q -batch \
+              -ex 'set pagination off' \
+              -ex 'info proc mappings' \
+              -ex 'thread apply all bt full' \
+              -p "$WINEBOOT_PID" >"$TMPDIR/wineboot-attach.out" 2>&1
+            GDB_RC=$?
+            echo "WINEBOOT_GDB_ATTACH_EXIT=$GDB_RC"
+            cat "$TMPDIR/wineboot-attach.out" || true
+          else
+            echo "Could not locate wineboot.exe process"
+          fi
+          timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          wait "$LAUNCH_PID"
           RC=$?
           set -e
-          echo "WINEBOOT_GDB_EXIT=$RC (probe should return 42 only after successful prefix initialization)"
-          cat "$TMPDIR/wineboot-gdb.out" || true
+          echo "WINE_LAUNCH_EXIT=$RC"
+          cat "$TMPDIR/wine-launch.out" || true
           ps -ef || true
           timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
-          grep -Fq "exited with code 052" "$TMPDIR/wineboot-gdb.out"
+          [ "$RC" -eq 42 ]
           SCRIPT
           chmod a+r incoming/*
           timeout -k 5s 180s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
