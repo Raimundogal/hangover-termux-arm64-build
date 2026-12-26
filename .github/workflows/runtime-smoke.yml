@@ -84,13 +84,17 @@ jobs:
           export WINEDEBUG=+timestamp,+seh,+loaddll
           export HODLL64=libarm64ecfex.dll
           set +e
-          timeout -k 2s 15s gdb -q -batch \
+          timeout -k 2s 45s gdb -q -batch \
             -ex 'set pagination off' \
             -ex 'set detach-on-fork off' \
             -ex 'set schedule-multiple on' \
             -ex 'handle SIGSEGV stop print nopass' \
             -ex 'handle SIGBUS stop print nopass' \
             -ex run \
+            -ex continue \
+            -ex continue \
+            -ex continue \
+            -ex continue \
             -ex 'info inferiors' \
             -ex 'thread apply all bt full' \
             --args "$PREFIX/opt/hangover-wine/bin/wine" /incoming/probe.exe >"$TMPDIR/wineboot-gdb.out" 2>&1
