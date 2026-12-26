@@ -58,7 +58,7 @@ jobs:
           x86_64-w64-mingw32-as -o incoming/probe.o incoming/probe.s
           x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
           file incoming/probe.exe | tee evidence/probe.txt
-      - name: Trace explicit FEX x64 launch
+      - name: Capture first Wine exception
         shell: bash
         run: |
           set -euo pipefail
@@ -71,7 +71,7 @@ jobs:
           apt-get update
           apt-get install -y x11-repo
           apt-get update
-          apt-get install -y /incoming/*.deb strace xorg-server-xvfb
+          apt-get install -y /incoming/*.deb gdb xorg-server-xvfb
           dpkg-query -W 'hangover*'
           mkdir -p "$TMPDIR"
           Xvfb :77 -screen 0 1024x768x24 -nolisten tcp >"$TMPDIR/xvfb.log" 2>&1 &
@@ -80,19 +80,24 @@ jobs:
           "$PREFIX/opt/hangover-wine/bin/wine" --version
           PRELOADER="$PREFIX/opt/hangover-wine/lib/wine/aarch64-unix/wine-preloader"
           mv "$PRELOADER" "$PRELOADER.disabled-for-smoke"
+          export WINEPREFIX="$HOME/fexprobe-prefix"
+          export WINEDEBUG=+timestamp,+seh,+loaddll
+          export HODLL64=libarm64ecfex.dll
           set +e
-          timeout -k 2s 15s strace -ff -tt -T -s 256 -o "$TMPDIR/fexprobe.trace" env WINEPREFIX="$HOME/fexprobe-prefix" WINEDEBUG=+timestamp,+seh,+loaddll HODLL64=libarm64ecfex.dll hangover-wine /incoming/probe.exe >"$TMPDIR/fexprobe.out" 2>&1
+          timeout -k 2s 15s gdb -q -batch \
+            -ex 'set pagination off' \
+            -ex 'handle SIGSEGV stop print nopass' \
+            -ex 'handle SIGBUS stop print nopass' \
+            -ex run \
+            -ex 'thread apply all bt full' \
+            --args "$PREFIX/opt/hangover-wine/bin/wine" /incoming/probe.exe >"$TMPDIR/wineboot-gdb.out" 2>&1
           RC=$?
           set -e
-          echo "EXPLICIT_FEX_PROBE_EXIT=$RC (expected 42)"
-          cat "$TMPDIR/fexprobe.out" || true
-          for TRACE in "$TMPDIR"/fexprobe.trace*; do
-            echo "===== $TRACE (last 35 lines) ====="
-            tail -n 35 "$TRACE" || true
-          done
+          echo "WINEBOOT_GDB_EXIT=$RC (probe should return 42 only after successful prefix initialization)"
+          cat "$TMPDIR/wineboot-gdb.out" || true
           ps -ef || true
           timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
-          [ "$RC" -eq 42 ]
+          grep -Fq "exited with code 052" "$TMPDIR/wineboot-gdb.out"
           SCRIPT
           chmod a+r incoming/*
           timeout -k 5s 180s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" "$IMAGE" bash /incoming/smoke.sh 2>&1 | tee evidence/runtime.log
