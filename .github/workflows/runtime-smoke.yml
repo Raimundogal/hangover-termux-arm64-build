@@ -91,9 +91,13 @@ jobs:
             -ex 'handle SIGSEGV stop print nopass' \
             -ex 'handle SIGBUS stop print nopass' \
             -ex run \
+            -ex 'inferior 1' \
             -ex continue \
+            -ex 'inferior 1' \
             -ex continue \
+            -ex 'inferior 1' \
             -ex continue \
+            -ex 'inferior 1' \
             -ex continue \
             -ex 'info inferiors' \
             -ex 'thread apply all bt full' \
