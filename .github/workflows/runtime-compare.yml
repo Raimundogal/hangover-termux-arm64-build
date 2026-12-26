@@ -1,0 +1,179 @@
+name: Hangover ARM64 Bionic controlled comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/runtime-compare.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-runtime-comparison
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Download the immutable 12.0-rc3 build
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 51586852734
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Verify identical host and exact candidate hashes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          uname -a | tee evidence/host.txt
+          test "$(uname -m)" = aarch64
+          cd incoming
+          sha256sum -c SHA256SUMS
+          cat <<'HASHES' | sha256sum -c - | tee ../evidence/candidate-hashes.txt
+          e295b26709d90e517a316af278843d5cafb36d72336b3be42fc42aab28f0953a  hangover-libarm64ecfex_12.0~rc3_aarch64.deb
+          04d23908dc807da76e0cb604c9a81bb01094031cc38d4d46484397022f802f9e  hangover-libwow64fex_12.0~rc3_aarch64.deb
+          8cde0e9129b80e9a549b895def325c64050f65130446fdbed6e95e84d5ea901f  hangover-wine_12.0~rc3_aarch64.deb
+          fdd2e1d2e84ffd3964a3767f99290fdd3d36208883894d3496053a0d58611b77  hangover-wowbox64_12.0~rc3_aarch64.deb
+          1f41c0758630f6914299422777be5bf75e4cff73381de50899b601594b16950a  hangover_12.0~rc3_aarch64.deb
+          HASHES
+      - name: Build the same minimal Windows x64 probe
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
+          cat > incoming/probe.s <<'ASM'
+          .text
+          .global main
+          main:
+            subq $40, %rsp
+            movl $42, %ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          ASM
+          printf 'LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess\n' > incoming/kernel32.def
+          x86_64-w64-mingw32-dlltool -d incoming/kernel32.def -l incoming/kernel32.a
+          x86_64-w64-mingw32-as -o incoming/probe.o incoming/probe.s
+          x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
+          file incoming/probe.exe | tee evidence/probe.txt
+          sha256sum incoming/probe.exe | tee evidence/probe.sha256
+      - name: Compare stock and isolated preloader fallback on both versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32"
+          docker pull --platform linux/arm64 "$IMAGE" 2>&1 | tee evidence/image.log
+          printf '%s\n' "$IMAGE" > evidence/image-digest.txt
+          cat > incoming/compare.sh <<'SCRIPT'
+          set -eu
+          edition="$1"
+          mode="$2"
+          test "$(uname -m)" = aarch64
+          printf 'CASE=%s MODE=%s\n' "$edition" "$mode"
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y strace xorg-server-xvfb
+          package_names="hangover hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64"
+          if [ "$edition" = official-11.16 ]; then
+            set --
+            for package in $package_names; do
+              version="$(apt-cache policy "$package" | awk '/Candidate:/ {print $2; exit}')"
+              case "$version" in
+                11.16|11.16-*) set -- "$@" "$package=$version" ;;
+                *) echo "BASELINE_UNAVAILABLE package=$package candidate=$version"; exit 91 ;;
+              esac
+            done
+            apt-get install -y "$@"
+          else
+            apt-get install -y /incoming/*.deb
+          fi
+          dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /out/installed-packages.txt
+          for package in $package_names; do
+            version="$(dpkg-query -W -f='${Version}' "$package")"
+            printf 'INSTALLED %s=%s\n' "$package" "$version"
+            case "$edition:$version" in
+              official-11.16:11.16|official-11.16:11.16-*|candidate-12.0rc3:12.0~rc3) ;;
+              *) echo "PACKAGE_VERSION_MISMATCH"; exit 92 ;;
+            esac
+          done
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1024x768x24 -nolisten tcp > "$TMPDIR/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          export DISPLAY=:77
+          sleep 2
+          if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+            cat "$TMPDIR/xvfb.log"; echo "XSERVER_FAILED"; exit 93
+          fi
+          cp "$TMPDIR/xvfb.log" /out/xvfb.log
+          hangover-wine --version | tee /out/wine-version.txt
+          preloader="$PREFIX/opt/hangover-wine/lib/wine/aarch64-unix/wine-preloader"
+          if [ -f "$preloader" ]; then
+            sha256sum "$preloader" > /out/preloader.sha256
+            echo "PRELOADER_PRESENT=1"
+            if [ "$mode" = isolated-fallback ]; then
+              mv "$preloader" "$preloader.disabled-for-comparison"
+            fi
+          else
+            echo "PRELOADER_PRESENT=0"
+            if [ "$mode" = isolated-fallback ]; then
+              echo "FALLBACK_NOT_APPLICABLE"; exit 94
+            fi
+          fi
+          # Each probe gets a separate new prefix. No Incogniton or user files.
+          launch_probe() {
+            label="$1"
+            shift
+            export WINEPREFIX="$HOME/compare-$label"
+            set +e
+            timeout -k 2s 20s strace -ff -tt -T -s 160 -e trace=%process,%signal,%memory -o "$TMPDIR/$label.trace" env WINEDEBUG=+timestamp,+seh,+loaddll HODLL64=libarm64ecfex.dll hangover-wine "$@" > "$TMPDIR/$label.log" 2>&1
+            rc=$?
+            set -e
+            printf '%s_EXIT=%s\n' "$label" "$rc" | tee -a /out/outcomes.txt
+            cp "$TMPDIR/$label.log" "/out/$label.log"
+            head -n 40 "$TMPDIR/$label.log" || true
+            tail -n 40 "$TMPDIR/$label.log" || true
+            for trace in "$TMPDIR/$label.trace"*; do
+              [ -f "$trace" ] || continue
+              gzip -c "$trace" > "/out/$(basename "$trace").gz"
+            done
+            ps -ef > "/out/$label-processes.txt" || true
+            timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+            printf '%s\n' "$rc" > "/out/$label.exit"
+          }
+          launch_probe WINEBOOT wineboot -u
+          launch_probe X64 /incoming/probe.exe
+          test "$(cat /out/WINEBOOT.exit)" = 0 && test "$(cat /out/X64.exit)" = 42
+          SCRIPT
+          chmod a+r incoming/*
+          printf 'edition\tpreloader\tcontainer_exit\twineboot_exit\tx64_exit\n' > evidence/comparison.tsv
+          for edition in official-11.16 candidate-12.0rc3; do
+            for mode in stock isolated-fallback; do
+              case_name="$edition-$mode"
+              mkdir -p "evidence/$case_name"
+              chmod a+w "evidence/$case_name"
+              set +e
+              timeout -k 5s 210s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence/$case_name:/out" "$IMAGE" bash /incoming/compare.sh "$edition" "$mode" 2>&1 | tee "evidence/$case_name/container.log"
+              statuses=("${PIPESTATUS[@]}")
+              set -e
+              rc="${statuses[0]}"
+              if [ "${statuses[1]}" != 0 ]; then echo "LOG_CAPTURE_FAILED"; exit 95; fi
+              wineboot="$(cat "evidence/$case_name/WINEBOOT.exit" 2>/dev/null || echo NA)"
+              x64="$(cat "evidence/$case_name/X64.exit" 2>/dev/null || echo NA)"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$edition" "$mode" "$rc" "$wineboot" "$x64" >> evidence/comparison.tsv
+            done
+          done
+          cat evidence/comparison.tsv
+          # Success here means collection completed, not successful Wine execution.
+          # Technical success is defined exclusively by the per-case 0/42 results.
+          test "$(wc -l < evidence/comparison.tsv)" -eq 5
+      - name: Preserve the comparison and all bounded logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-bionic-comparison-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
