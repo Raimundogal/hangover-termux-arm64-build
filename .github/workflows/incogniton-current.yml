@@ -1,0 +1,112 @@
+name: Hangover 11.16 current official Windows application smoke test
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-current.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  original:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 52009178122
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Fetch and verify official Windows installer
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          cp incoming/SHA256SUMS evidence/
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 240 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o incoming/installer.exe -w '%{url_effective}\n' https://incogniton.com/incognitondownloadwin5 | sed 's/?.*//' > evidence/installer-source.txt
+          sha256sum incoming/installer.exe | tee evidence/installer-sha256.txt
+          file incoming/installer.exe | tee evidence/installer-type.txt
+          grep -q 'PE32' evidence/installer-type.txt
+          echo "b667ceb3764fa59503a789171ecb96c08a01f998052ac1831e0a8d6bbbd6ecef  incoming/installer.exe" | sha256sum -c | tee evidence/current-installer-match.txt
+          sudo apt-get update
+          sudo apt-get install -y innoextract osslsigncode python3-pefile
+          osslsigncode verify -CAfile /etc/ssl/certs/ca-certificates.crt -in incoming/installer.exe > evidence/authenticode.txt 2>&1 || { cat evidence/authenticode.txt; exit 1; }
+          cat evidence/authenticode.txt
+          innoextract --list incoming/installer.exe > evidence/installer-list.txt 2>&1 || { cat evidence/installer-list.txt; exit 1; }
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > incoming/Dockerfile <<'DOCKER'
+          FROM termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          COPY *.deb /tmp/hangover/
+          RUN apt-get update && apt-get install -y x11-repo && apt-get update && apt-get install -y /tmp/hangover/*.deb xorg-server-xvfb && rm -rf /tmp/hangover
+          RUN apt-get install -y xorg-xwininfo || true
+          RUN apt-get install -y imagemagick || true
+          DOCKER
+          docker build --platform linux/arm64 -t hangover-original-local incoming 2>&1 | tee evidence/image.log
+      - name: Install original application and inspect first window without network or accounts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > incoming/original.sh <<'SCRIPT'
+          set -eu
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1280x1024x24 -nolisten tcp >/out/xvfb.log 2>&1 &
+          export DISPLAY=:77 WINEPREFIX="$HOME/original-smoke"
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll
+          export WINEDEBUG=+timestamp,+seh
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          export JAVA_TOOL_OPTIONS='-Xint -Dprism.order=sw -Dprism.lcdtext=false -Dprism.subpixeltext=off'
+          sleep 2
+          hangover-wine --version
+          timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
+          cp /incoming/installer.exe "$WINEPREFIX/drive_c/installer.exe"
+          set +e
+          timeout -k 5s 300s hangover-wine 'C:\installer.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- '/DIR=C:\incogniton-test' > /out/installer.log 2>&1
+          rc=$?
+          set -e
+          printf 'INSTALLER_EXIT=%s\n' "$rc" | tee /out/results.txt
+          app="$(find "$WINEPREFIX/drive_c" -type f -iname Incogniton.exe -print -quit)"
+          if [ -z "$app" ]; then echo INSTALLER_NO_APP | tee -a /out/results.txt; exit 1; fi
+          printf 'APP_EXE=%s\n' "$app" | tee -a /out/results.txt
+          find "$(dirname "$app")" -maxdepth 3 -type f \( -name '*.jar' -o -name '*.cfg' -o -name 'java.exe' \) > /out/app-layout.txt
+          if [ "$rc" -ne 0 ]; then echo INSTALLER_NOT_CLEAN | tee -a /out/results.txt; exit 1; fi
+          timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          timeout -k 5s 180s hangover-wine "$app" > /out/application.log 2>&1 &
+          launcher=$!
+          for i in $(seq 1 24); do
+            {
+              printf '\n=== sample %s ===\n' "$i"
+              if command -v xwininfo >/dev/null; then xwininfo -root -tree || true; fi
+              ps -ef | grep -Ei 'incogniton|java|wine' | grep -v grep || true
+            } >> /out/window-samples.txt
+            if command -v import >/dev/null; then timeout 5s import -window root /out/window-latest.png || true; fi
+            if ! kill -0 "$launcher" 2>/dev/null; then break; fi
+            sleep 5
+          done
+          if kill -0 "$launcher" 2>/dev/null; then echo LAUNCHER_ALIVE_AT_SAMPLE_END | tee -a /out/results.txt; else
+            set +e
+            wait "$launcher"
+            rc=$?
+            set -e
+            printf 'LAUNCHER_EXIT=%s\n' "$rc" | tee -a /out/results.txt
+          fi
+          timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          cat /out/results.txt
+          SCRIPT
+          chmod a+r incoming/original.sh
+          chmod a+w evidence
+          timeout -k 5s 900s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-original-local bash /incoming/original.sh 2>&1 | tee evidence/container.log
+      - name: Preserve diagnostic evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: current-app-offline-smoke-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
