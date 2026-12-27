@@ -1,0 +1,347 @@
+name: Hangover 11.16 experimental PE read-only COW cache
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-pe-ro-cache-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hangover-pe-ro-cache-build
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+      TERMUX_COMMIT: 737ee7771f3e85983cd8a5c04c594841955f842c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare official Termux source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git init termux-packages
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TERMUX_COMMIT"
+          git -C termux-packages checkout --detach FETCH_HEAD
+          test "$(git -C termux-packages rev-parse HEAD)" = "$TERMUX_COMMIT"
+          cp -a recipe/. termux-packages/x11-packages/hangover-wine/
+          cat > termux-packages/x11-packages/hangover-wine/9000-pe-ro-cache.patch <<'PATCH_EOF'
+          --- a/server/mapping.c
+          +++ b/server/mapping.c
+          @@ -75,7 +75,9 @@
+               struct object   obj;             /* object header */
+               struct fd      *fd;              /* file descriptor of the mapped PE file */
+               struct file    *file;            /* temp file holding the shared data */
+          -    struct list     entry;           /* entry in global shared maps list */
+          +    struct list     entry;           /* entry in global shared maps list */
+          +    int             readonly_cache;  /* opt-in private COW image backing */
+          +    struct stat     source_stat;     /* identity/version of cached original */
+           };
+           
+           static void shared_map_dump( struct object *obj, int verbose );
+          @@ -465,7 +467,7 @@
+               struct shared_map *ptr;
+           
+               LIST_FOR_EACH_ENTRY( ptr, &shared_map_list, struct shared_map, entry )
+          -        if (is_same_file_fd( ptr->fd, fd ))
+          +        if (!ptr->readonly_cache && is_same_file_fd( ptr->fd, fd ))
+                       return (struct shared_map *)grab_object( ptr );
+               return NULL;
+           }
+          @@ -576,7 +578,136 @@
+               return 0;
+           }
+           
+          -/* allocate and fill the temp file for a shared PE image mapping */
+          +/* Experimental, opt-in, read-only backing for large unaligned PE sections.
+          + * Reuse wineserver's view lifetime tracking, never expose a writable backing
+          + * handle, and fall back to the original loader whenever this is unavailable. */
+          +#ifdef __linux__
+          +static int ro_cache_section( const IMAGE_SECTION_HEADER *sec, size_t map_size, off_t file_start )
+          +{
+          +    return (!memcmp( sec->Name, ".text\0\0", 8 ) || !memcmp( sec->Name, ".rdata\0", 8 )) &&
+          +           (sec->Characteristics & IMAGE_SCN_MEM_READ) &&
+          +           !(sec->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) &&
+          +           !(sec->VirtualAddress & page_mask) && (file_start & page_mask) &&
+          +           map_size >= 1024 * 1024;
+          +}
+          +
+          +static int same_ro_cache_source( const struct stat *a, const struct stat *b )
+          +{
+          +    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+          +           a->st_size == b->st_size &&
+          +           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+          +           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+          +}
+          +
+          +static void build_readonly_pe_cache( struct mapping *mapping, size_t align_mask, int fd,
+          +                                    IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+          +{
+          +    const char *enable = getenv( "HANGOVER_PE_RO_CACHE" );
+          +    struct shared_map *shared;
+          +    struct stat source, after, backing;
+          +    struct file *file;
+          +    unsigned int i, count = 0, selected[2], saved_error = get_error();
+          +    size_t map_size, file_size, cache_size = 0;
+          +    off_t read_pos;
+          +    int rw = -1, ro = -1;
+          +    char path[64], *buffer = NULL;
+          +    void *test;
+          +
+          +    if (!enable || strcmp( enable, "1" ) || host_page_mask != page_mask || align_mask != page_mask ||
+          +        mapping->image.machine != IMAGE_FILE_MACHINE_AMD64 ||
+          +        !(mapping->image.image_charact & IMAGE_FILE_DLL) ||
+          +        (mapping->image.image_flags & IMAGE_FLAGS_ImageMappedFlat) ||
+          +        fstat( fd, &source ) || source.st_size <= 0) return;
+          +
+          +    for (i = 0; i < nb_sec; i++)
+          +    {
+          +        get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+          +        if (!ro_cache_section( &sec[i], map_size, read_pos )) continue;
+          +        if (count == 2 || !file_size || read_pos < 0 ||
+          +            (file_pos_t)read_pos + file_size > (file_pos_t)source.st_size ||
+          +            (mem_size_t)sec[i].VirtualAddress + map_size > mapping->image.map_size) return;
+          +        selected[count++] = i;
+          +        if ((mem_size_t)sec[i].VirtualAddress + map_size > cache_size)
+          +            cache_size = sec[i].VirtualAddress + map_size;
+          +    }
+          +    if (count != 2 || cache_size > 512 * 1024 * 1024) return;
+          +
+          +    /* Only these two non-overlapping sections are admitted. */
+          +    if (!memcmp( sec[selected[0]].Name, sec[selected[1]].Name, 8 )) return;
+          +    get_section_sizes( &sec[selected[0]], align_mask, &map_size, &read_pos, &file_size );
+          +    if (sec[selected[0]].VirtualAddress + map_size > sec[selected[1]].VirtualAddress) return;
+          +
+          +    LIST_FOR_EACH_ENTRY( shared, &shared_map_list, struct shared_map, entry )
+          +    {
+          +        if (shared->readonly_cache && is_same_file_fd( shared->fd, mapping->fd ) &&
+          +            same_ro_cache_source( &shared->source_stat, &source ))
+          +        {
+          +            mapping->shared = (struct shared_map *)grab_object( shared );
+          +            mapping->image.image_flags |= IMAGE_FLAGS_PeReadOnlyCache;
+          +            return;
+          +        }
+          +    }
+          +
+          +    /* A sparse image-sized backing places each cached section at its RVA. */
+          +    if ((rw = create_temp_file( cache_size )) == -1) goto done;
+          +    if (fstat( rw, &backing ) || backing.st_size != cache_size) goto done;
+          +    if (!(buffer = malloc( 1024 * 1024 ))) goto done;
+          +    for (i = 0; i < count; i++)
+          +    {
+          +        IMAGE_SECTION_HEADER *s = &sec[selected[i]];
+          +        size_t left;
+          +        off_t write_pos = s->VirtualAddress;
+          +        get_section_sizes( s, align_mask, &map_size, &read_pos, &file_size );
+          +        left = file_size;
+          +        while (left)
+          +        {
+          +            size_t chunk = min( left, 1024 * 1024 );
+          +            ssize_t n = pread( fd, buffer, chunk, read_pos );
+          +            if (n <= 0 || pwrite( rw, buffer, n, write_pos ) != n) goto done;
+          +            read_pos += n;
+          +            write_pos += n;
+          +            left -= n;
+          +        }
+          +    }
+          +    if (fstat( fd, &after ) || !same_ro_cache_source( &source, &after )) goto done;
+          +
+          +    /* Reopen the unlinked backing read-only; close the only write descriptor. */
+          +    if (fchmod( rw, 0400 )) goto done;
+          +    snprintf( path, sizeof(path), "/proc/self/fd/%d", rw );
+          +    if ((ro = open( path, O_RDONLY | O_CLOEXEC )) == -1) goto done;
+          +    close( rw );
+          +    rw = -1;
+          +    /* Do not attempt to bypass a noexec filesystem or OS policy. */
+          +    test = mmap( NULL, page_mask + 1, PROT_READ | PROT_EXEC, MAP_PRIVATE, ro,
+          +                 sec[selected[0]].VirtualAddress );
+          +    if (test == MAP_FAILED) goto done;
+          +    munmap( test, page_mask + 1 );
+          +
+          +    file = create_file_for_fd( ro, FILE_GENERIC_READ, 0 );
+          +    ro = -1; /* create_file_for_fd consumes the descriptor even on error */
+          +    if (!file) goto done;
+          +    if (!(shared = alloc_object( &shared_map_ops )))
+          +    {
+          +        release_object( file );
+          +        goto done;
+          +    }
+          +    shared->fd = (struct fd *)grab_object( mapping->fd );
+          +    shared->file = file;
+          +    shared->readonly_cache = 1;
+          +    shared->source_stat = source;
+          +    list_add_head( &shared_map_list, &shared->entry );
+          +    mapping->shared = shared;
+          +    mapping->image.image_flags |= IMAGE_FLAGS_PeReadOnlyCache;
+          +
+          +done:
+          +    if (rw != -1) close( rw );
+          +    if (ro != -1) close( ro );
+          +    free( buffer );
+          +    set_error( saved_error );
+          +}
+          +#endif
+          +
+          +/* allocate and fill the temp file for a shared PE image mapping */
+           static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd,
+                                            IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+           {
+          @@ -603,7 +734,13 @@
+                       total_size += map_size;
+                   }
+               }
+          -    if (!total_size) return 1;  /* nothing to do */
+          +    if (!total_size)
+          +    {
+          +#ifdef __linux__
+          +        build_readonly_pe_cache( mapping, align_mask, fd, sec, nb_sec );
+          +#endif
+          +        return 1;
+          +    }
+           
+               if ((mapping->shared = get_shared_file( mapping->fd ))) return 1;
+           
+          @@ -643,8 +780,10 @@
+           
+               if (!(shared = alloc_object( &shared_map_ops ))) goto error;
+               shared->fd = (struct fd *)grab_object( mapping->fd );
+          -    shared->file = file;
+          -    list_add_head( &shared_map_list, &shared->entry );
+          +    shared->file = file;
+          +    shared->readonly_cache = 0;
+          +    memset( &shared->source_stat, 0, sizeof(shared->source_stat) );
+          +    list_add_head( &shared_map_list, &shared->entry );
+               mapping->shared = shared;
+               free( buffer );
+               return 1;
+          @@ -1582,7 +1721,7 @@
+           
+               if (mapping->shared)
+                   reply->shared_file = alloc_handle( current->process, mapping->shared->file,
+          -                                           GENERIC_READ|GENERIC_WRITE, 0 );
+          +                                           mapping->shared->readonly_cache ? GENERIC_READ : GENERIC_READ|GENERIC_WRITE, 0 );
+               release_object( mapping );
+           }
+           
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -3172,8 +3172,22 @@
+                   /* Note: if the section is not aligned properly map_file_into_view will magically
+                    *       fall back to read(), so we don't need to check anything here.
+                    */
+          -        end = file_start + file_size;
+          -        if (sec[i].PointerToRawData >= st.st_size ||
+          +        end = file_start + file_size;
+          +        if ((image_info->image_flags & IMAGE_FLAGS_PeReadOnlyCache) && shared_fd >= 0 &&
+          +            host_page_mask == page_mask && align_mask == page_mask &&
+          +            (!memcmp( sec[i].Name, ".text\0\0", 8 ) || !memcmp( sec[i].Name, ".rdata\0", 8 )) &&
+          +            (sec[i].Characteristics & IMAGE_SCN_MEM_READ) &&
+          +            !(sec[i].Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) &&
+          +            !(sec[i].VirtualAddress & page_mask) && (file_start & page_mask) && map_size >= 1024 * 1024 &&
+          +            sec[i].PointerToRawData < st.st_size && end >= file_start && end <= st.st_size &&
+          +            mmap( ptr + sec[i].VirtualAddress, map_size, PROT_READ | PROT_WRITE,
+          +                  MAP_FIXED | MAP_PRIVATE, shared_fd, sec[i].VirtualAddress ) != MAP_FAILED)
+          +        {
+          +            TRACE_(module)( "PE_RO_CACHE mapped %.8s at %p size %lx\n", sec[i].Name,
+          +                            ptr + sec[i].VirtualAddress, map_size );
+          +            continue;  /* aligned backing is already zero-padded */
+          +        }
+          +        if (sec[i].PointerToRawData >= st.st_size ||
+                       end > ((st.st_size + sector_align) & ~sector_align) ||
+                       end < file_start ||
+                       map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+          @@ -3417,7 +3431,9 @@
+                   return status;
+           
+               if (pe_mapping->shared_file &&
+          -        ((status = server_get_unix_fd( pe_mapping->shared_file, FILE_READ_DATA|FILE_WRITE_DATA,
+          +        ((status = server_get_unix_fd( pe_mapping->shared_file,
+          +                                       (pe_mapping->image.image_flags & IMAGE_FLAGS_PeReadOnlyCache) ?
+          +                                       FILE_READ_DATA : FILE_READ_DATA|FILE_WRITE_DATA,
+                                                  &shared_fd, &shared_needs_close, NULL, NULL ))))
+               {
+                   if (needs_close) close( unix_fd );
+          --- a/server/protocol.def
+          +++ b/server/protocol.def
+          @@ -888,7 +888,8 @@
+           #define IMAGE_FLAGS_ImageDynamicallyRelocated 0x04
+           #define IMAGE_FLAGS_ImageMappedFlat           0x08
+           #define IMAGE_FLAGS_BaseBelow4gb              0x10
+          -#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_PeReadOnlyCache           0x40
+           
+           struct rawinput_device
+           {
+          --- a/include/wine/server_protocol.h
+          +++ b/include/wine/server_protocol.h
+          @@ -872,7 +872,8 @@
+           #define IMAGE_FLAGS_ImageDynamicallyRelocated 0x04
+           #define IMAGE_FLAGS_ImageMappedFlat           0x08
+           #define IMAGE_FLAGS_BaseBelow4gb              0x10
+          -#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_PeReadOnlyCache           0x40
+           
+           struct rawinput_device
+           {
+          PATCH_EOF
+          cp termux-packages/x11-packages/hangover-wine/9000-pe-ro-cache.patch evidence/
+          sha256sum evidence/9000-pe-ro-cache.patch | tee evidence/patch.sha256
+          git -C termux-packages diff -- x11-packages/hangover-wine | tee evidence/recipe.diff
+          bash -n termux-packages/x11-packages/hangover-wine/build.sh
+          df -h .
+      - name: Make room in disposable hosted runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h .
+          if [ "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -lt 26 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+      - name: Build with official Termux container
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd termux-packages
+          docker pull "$TERMUX_BUILDER_IMAGE_NAME" 2>&1 | tee ../evidence/image.log || exit 1
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -i -j4 --library bionic hangover-wine 2>&1 | tee ../evidence/build.log
+      - name: Verify produced packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./verify-debs.sh termux-packages/output | tee evidence/verify.log
+          # Ensure the experimental source reached both compiled Wine components.
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          for p in termux-packages/output/*.deb; do dpkg-deb -x "$p" "$work"; done
+          runtime="$work/data/data/com.termux/files/usr/opt/hangover-wine"
+          grep -a -F -q 'HANGOVER_PE_RO_CACHE' "$runtime/bin/wineserver"
+          grep -a -F -q 'PE_RO_CACHE mapped' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          echo 'Experimental server/client binary markers verified' | tee -a evidence/verify.log
+          mkdir -p verified-debs
+          cp termux-packages/output/*.deb verified-debs/
+          (cd verified-debs && sha256sum ./*.deb > SHA256SUMS)
+      - name: Preserve build logs even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-pe-ro-cache-build-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Preserve statically verified packages
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-pe-ro-cache-debs-EXPERIMENTAL-runtime-untested
+          path: verified-debs/
+          retention-days: 7
+          if-no-files-found: error
