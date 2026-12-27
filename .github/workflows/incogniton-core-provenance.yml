@@ -1,0 +1,103 @@
+name: Incogniton 157 Windows x64 official distribution provenance and PE inspection
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-core-provenance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - name: Fetch candidate public vendor archive and inspect without execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence work
+          # The vendor documentation publishes the equivalent versioned link format for 152.
+          # 157 is a candidate inferred from that public format and the observed mobile version.
+          # https://docs.incogniton.com/browser-and-browser-profiles/troubleshooting/browser-doesnt-launch
+          url='https://www.incogniton.com/157IncognitonWindows64Browser'
+          printf '%s\n' "$url" > evidence/candidate-source.txt
+          set +e
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 1 --max-time 300 --max-filesize 450000000 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o work/browser.zip -w '%{http_code}\n%{url_effective}\n%{size_download}\n' "$url" > work/response.txt
+          rc=$?
+          set -e
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          l=Path('work/response.txt').read_text().splitlines()
+          if len(l)>=3:
+              Path('evidence/download-response.txt').write_text(f'HTTP={l[0]}\nFINAL_HOST={urlsplit(l[1]).hostname}\nBYTES={l[2]}\n')
+          PY
+          printf 'CURL_EXIT=%s\n' "$rc" | tee evidence/download-status.txt
+          if [ "$rc" -ne 0 ]; then
+            echo EXACT_157_DOWNLOAD_FAILED | tee -a evidence/download-status.txt
+            exit 1
+          fi
+          file work/browser.zip | tee evidence/archive-type.txt
+          sha256sum work/browser.zip | tee evidence/archive-sha256.txt
+          sudo apt-get update
+          sudo apt-get install -y python3-pefile osslsigncode
+          python3 - <<'PY'
+          import json, pathlib, shutil, zipfile, pefile, hashlib
+          p=pathlib.Path('work/browser.zip')
+          with zipfile.ZipFile(p) as z:
+              infos=z.infolist()
+              if len(infos)>50000 or sum(i.file_size for i in infos)>2500000000:
+                  raise SystemExit('Archive too large to inspect safely')
+              targets={}
+              for basename in ('chrome.exe','chrome.dll'):
+                  matches=[i for i in infos if not i.is_dir() and pathlib.PurePosixPath(i.filename.replace('\\','/')).name.lower()==basename]
+                  if len(matches)!=1:
+                      raise SystemExit(f'Expected one {basename}, got {len(matches)}')
+                  m=matches[0]
+                  if m.file_size>450000000:
+                      raise SystemExit('PE too large')
+                  dest=pathlib.Path('work')/basename
+                  with z.open(m) as source, dest.open('wb') as out:
+                      shutil.copyfileobj(source,out)
+                  targets[basename]=dest
+              versions=[]
+              for i in infos:
+                  if pathlib.PurePosixPath(i.filename.replace('\\','/')).name.lower()=='version.txt' and i.file_size<=128:
+                      versions.append(z.read(i).decode('utf-8','replace').strip())
+              pathlib.Path('evidence/archive-summary.json').write_text(json.dumps({'entries':len(infos),'uncompressed_bytes':sum(i.file_size for i in infos),'version_txt':versions},indent=2))
+          report={}
+          for name, path in targets.items():
+              pe=pefile.PE(str(path))
+              fixed=[]
+              for v in getattr(pe,'VS_FIXEDFILEINFO',[]):
+                  fixed.append('.'.join(map(str,[v.FileVersionMS>>16,v.FileVersionMS&65535,v.FileVersionLS>>16,v.FileVersionLS&65535])))
+              imports={}
+              for attr in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT'):
+                  imports[attr]=[]
+                  for dll in getattr(pe,attr,[]):
+                      for item in dll.imports:
+                          if item.name and item.name.decode('ascii','replace') in ('GetPointerDevice','GetPointerDevices','GetPointerDeviceRects'):
+                              imports[attr].append({'dll':dll.dll.decode('ascii','replace'),'name':item.name.decode('ascii','replace')})
+              report[name]={'machine':hex(pe.FILE_HEADER.Machine),'file_versions':fixed,'pointer_imports':imports,'sha256':hashlib.file_digest(path.open('rb'),'sha256').hexdigest(),'security_directory_size':pe.OPTIONAL_HEADER.DATA_DIRECTORY[4].Size}
+              pe.close()
+          pathlib.Path('evidence/pe-inspection.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if not all(v['machine']=='0x8664' and any(x.startswith('157.') for x in v['file_versions']) for v in report.values()):
+              raise SystemExit('Candidate not verified as Windows x64 157 by PE metadata')
+          PY
+          set +e
+          osslsigncode verify -CAfile /etc/ssl/certs/ca-certificates.crt -in work/chrome.exe > evidence/chrome-authenticode.txt 2>&1
+          rc=$?
+          set -e
+          printf 'SIGNATURE_VERIFY_EXIT=%s\n' "$rc" > evidence/signature-status.txt
+          echo EXACT_157_PE_METADATA_CONFIRMED_NO_EXECUTION | tee evidence/result.txt
+      - name: Preserve metadata only, never publish vendor binaries
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: incogniton-core-157-provenance-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
