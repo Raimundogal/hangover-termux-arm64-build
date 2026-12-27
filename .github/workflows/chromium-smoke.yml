@@ -1,4 +1,4 @@
-name: Hangover 11.16 Chromium sandbox compatibility diagnosis
+name: Hangover 11.16 Chromium USER32 import diagnosis
 on:
   push:
     branches:
@@ -35,6 +35,35 @@ jobs:
           unzip -q chrome.zip -d incoming
           file incoming/chrome-win64/chrome.exe | tee evidence/chrome-file.txt
           grep -q 'x86-64' evidence/chrome-file.txt
+      - name: Compare exact Chrome delay imports against packaged Wine exports
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3-pefile
+          mkdir -p extracted
+          dpkg-deb -x incoming/hangover-wine_11.16_aarch64.deb extracted
+          /usr/bin/python3 - <<'PY' | tee evidence/delay-imports.txt
+          import pathlib, pefile
+          c = pefile.PE('incoming/chrome-win64/chrome.dll', fast_load=True)
+          c.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
+          core = {'user32.dll','dwmapi.dll','uxtheme.dll','gdi32.dll','imm32.dll'}
+          for dll in c.DIRECTORY_ENTRY_DELAY_IMPORT:
+              name = dll.dll.decode().lower()
+              if name not in core:
+                  continue
+              imports = {i.name.decode() if i.name else '#'+str(i.ordinal) for i in dll.imports}
+              print('CHROME', name, len(imports), 'delayed imports')
+              for p in pathlib.Path('extracted').rglob(name):
+                  try:
+                      w = pefile.PE(str(p), fast_load=True)
+                      w.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_EXPORT']])
+                      exports = {x.name.decode() for x in w.DIRECTORY_ENTRY_EXPORT.symbols if x.name}
+                      exports |= {'#'+str(x.ordinal) for x in w.DIRECTORY_ENTRY_EXPORT.symbols}
+                      print('WINE', p, 'machine', hex(w.FILE_HEADER.Machine), 'missing', sorted(imports-exports))
+                  except Exception as e:
+                      print('PARSE_ERROR', p, str(e))
+          PY
       - name: Run local page under Wine and FEX, with disposable profiles
         shell: bash
         run: |
@@ -51,7 +80,7 @@ jobs:
           Xvfb :77 -screen 0 1024x768x24 -nolisten tcp > /out/xvfb.log 2>&1 &
           export DISPLAY=:77 WINEPREFIX="$HOME/chromium-smoke"
           export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll
-          export WINEDEBUG=+timestamp,+seh,+loaddll
+          export WINEDEBUG=+timestamp,+seh,+loaddll,+module
           sleep 2
           hangover-wine --version
           timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
@@ -59,10 +88,10 @@ jobs:
           chrome="$HOME/chrome-win64/chrome.exe"
           page='data:text/html,%3Ctitle%3EHangoverLocalProbe%3C%2Ftitle%3E%3Ch1%3EHangoverLocalProbe%3C%2Fh1%3E'
           printf 'mode\tresult\n' > /out/outcomes.tsv
-          for mode in headless-local-nosandbox gui-local-nosandbox; do
+          for mode in headless-local-lazy gui-local-lazy; do
             case "$mode" in
-              headless-local-nosandbox) set -- --headless --disable-gpu --no-sandbox ;;
-              gui-local-nosandbox) set -- --disable-gpu --no-sandbox ;;
+              headless-local-lazy) set -- --headless --disable-gpu --disable-features=EagerlyResolveCoreDllsImports ;;
+              gui-local-lazy) set -- --disable-gpu --disable-features=EagerlyResolveCoreDllsImports ;;
             esac
             profile="$WINEPREFIX/drive_c/cft-$mode"
             hangover-wine "$chrome" "--user-data-dir=C:\\cft-$mode" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --proxy-server=127.0.0.1:9 --enable-logging=stderr "$@" "$page" > "/out/$mode.log" 2>&1 &
@@ -109,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: chromium-sandbox-diagnostic-evidence
+          name: chromium-user32-diagnostic-evidence
           path: evidence/
           retention-days: 7
           if-no-files-found: warn
