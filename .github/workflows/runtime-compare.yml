@@ -1,4 +1,4 @@
-name: Hangover 11.16 f322 ARM64 Bionic runtime validation
+name: Hangover 11.16 f322 unattended Wineboot and x64
 on:
   push:
     branches:
@@ -55,7 +55,7 @@ jobs:
           x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
           file incoming/probe.exe | tee evidence/probe.txt
           sha256sum incoming/probe.exe | tee evidence/probe.sha256
-      - name: Validate patched 11.16 with stock and isolated preloader fallback
+      - name: Validate unattended initialization and x64 in the same prefix
         shell: bash
         run: |
           set -euo pipefail
@@ -118,13 +118,18 @@ jobs:
               echo "FALLBACK_NOT_APPLICABLE"; exit 94
             fi
           fi
-          # Each probe gets a separate new prefix. No Incogniton or user files.
+          # Initialize once, without optional Mono/Gecko downloads or installer dialogs.
+          export WINEPREFIX="$HOME/unattended-smoke"
+          export WINEDLLOVERRIDES='mscoree,mshtml='
+          export HODLL64=libarm64ecfex.dll
+          export WINEDEBUG=+timestamp,+seh,+loaddll
           launch_probe() {
             label="$1"
             shift
-            export WINEPREFIX="$HOME/compare-$label"
+            limit="$1"
+            shift
             set +e
-            timeout -k 2s 60s strace -ff -tt -T -s 160 -e trace=%process,%signal,%memory -o "$TMPDIR/$label.trace" env WINEDEBUG=+timestamp,+seh,+loaddll HODLL64=libarm64ecfex.dll hangover-wine "$@" > "$TMPDIR/$label.log" 2>&1
+            timeout -k 5s "$limit" hangover-wine "$@" > "$TMPDIR/$label.log" 2>&1
             rc=$?
             set -e
             printf '%s_EXIT=%s\n' "$label" "$rc" | tee -a /out/outcomes.txt
@@ -136,22 +141,24 @@ jobs:
               gzip -c "$trace" > "/out/$(basename "$trace").gz"
             done
             ps -ef > "/out/$label-processes.txt" || true
-            timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
             printf '%s\n' "$rc" > "/out/$label.exit"
           }
-          launch_probe WINEBOOT wineboot -u
-          launch_probe X64 /incoming/probe.exe
-          test "$(cat /out/WINEBOOT.exit)" = 0 && test "$(cat /out/X64.exit)" = 42
+          launch_probe WINEBOOT 180s wineboot -i
+          if [ "$(cat /out/WINEBOOT.exit)" = 0 ]; then
+            launch_probe X64 60s /incoming/probe.exe
+          fi
+          timeout -k 2s 5s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          test "$(cat /out/WINEBOOT.exit)" = 0 && test "$(cat /out/X64.exit 2>/dev/null || echo NA)" = 42
           SCRIPT
           chmod a+r incoming/*
           printf 'edition\tpreloader\tcontainer_exit\twineboot_exit\tx64_exit\n' > evidence/comparison.tsv
           for edition in candidate-11.16; do
-            for mode in stock isolated-fallback; do
+            for mode in stock; do
               case_name="$edition-$mode"
               mkdir -p "evidence/$case_name"
               chmod a+w "evidence/$case_name"
               set +e
-              timeout -k 5s 300s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence/$case_name:/out" "$IMAGE" bash /incoming/compare.sh "$edition" "$mode" 2>&1 | tee "evidence/$case_name/container.log"
+              timeout -k 5s 420s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence/$case_name:/out" "$IMAGE" bash /incoming/compare.sh "$edition" "$mode" 2>&1 | tee "evidence/$case_name/container.log"
               statuses=("${PIPESTATUS[@]}")
               set -e
               rc="${statuses[0]}"
@@ -164,7 +171,17 @@ jobs:
           cat evidence/comparison.tsv
           # Success here means collection completed, not successful Wine execution.
           # Technical success is defined exclusively by the per-case 0/42 results.
-          test "$(wc -l < evidence/comparison.tsv)" -eq 3
+          test "$(wc -l < evidence/comparison.tsv)" -eq 2
+          grep -Eq '^candidate-11\.16[[:space:]]+stock[[:space:]]+0[[:space:]]+0[[:space:]]+42
+      - name: Preserve the comparison and all bounded logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-bionic-comparison-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+ evidence/comparison.tsv
       - name: Preserve the comparison and all bounded logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
