@@ -50,14 +50,19 @@ jobs:
                       target.parent.mkdir(parents=True,exist_ok=True)
                       with z.open(i) as s,target.open('wb') as d:
                           shutil.copyfileobj(s,d)
-          matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()=='chrome.exe']
-          assert len(matches)==1
-          folder=matches[0].parent
-          assert (folder/'chrome.dll').is_file()
-          shutil.copytree(folder,'incoming/core157')
+          for name in ('chrome.exe','chrome.dll'):
+              matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()==name]
+              if len(matches)!=1:
+                  raise SystemExit(f'Expected one {name}, got {len(matches)}')
+              rel=matches[0].relative_to(root).as_posix()
+              pathlib.Path('evidence',name+'-relative-path.txt').write_text(rel+'\n')
+          # Preserve the whole distribution including the versioned DLL subtree.
+          shutil.copytree(root,'incoming/core157')
           PY
-          echo '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5  incoming/core157/chrome.exe' | sha256sum -c
-          echo '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19  incoming/core157/chrome.dll' | sha256sum -c
+          exe="incoming/core157/$(cat evidence/chrome.exe-relative-path.txt)"
+          dll="incoming/core157/$(cat evidence/chrome.dll-relative-path.txt)"
+          printf '%s  %s\n' '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5' "$exe" | sha256sum -c
+          printf '%s  %s\n' '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19' "$dll" | sha256sum -c
           sudo apt-get update
           sudo apt-get install -y osslsigncode
           # Sectigo EV code-signing cross-certificate, from its official KB:
@@ -101,7 +106,8 @@ jobs:
           openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem | tee evidence/sectigo-cross-verify.txt
           cat /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem > incoming/cert-check/temporary-ca.pem
           for bin in chrome.exe chrome.dll; do
-            osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in "incoming/core157/$bin" > "evidence/$bin-authenticode.txt" 2>&1 || { cat "evidence/$bin-authenticode.txt"; exit 1; }
+            target="incoming/core157/$(cat "evidence/$bin-relative-path.txt")"
+            osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in "$target" > "evidence/$bin-authenticode.txt" 2>&1 || { cat "evidence/$bin-authenticode.txt"; exit 1; }
             grep -q 'Signature verification: ok' "evidence/$bin-authenticode.txt"
             grep -q 'WorkingGreen B.V.' "evidence/$bin-authenticode.txt"
             echo "SIGNATURE_OK=$bin" | tee -a evidence/core-signatures.txt
@@ -150,7 +156,9 @@ jobs:
           hangover-wine --version
           timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
           cp -a /incoming/core157 "$HOME/core157"
-          chrome="$HOME/core157/chrome.exe"
+          chrome="$HOME/core157/$(cat /out/chrome.exe-relative-path.txt)"
+          test -f "$chrome"
+          printf '%s\n' "$chrome" > /out/runtime-executable.txt
           page='data:text/html,%3Ctitle%3EPending%3C%2Ftitle%3E%3Ccanvas%20id%3D%22c%22%20width%3D%228%22%20height%3D%228%22%3E%3C%2Fcanvas%3E%3Cscript%3Econst%20g%3Ddocument.getElementById(%22c%22).getContext(%222d%22)%3Bg.fillStyle%3D%22%23ff0000%22%3Bg.fillRect(0%2C0%2C8%2C8)%3Bconst%20p%3Dg.getImageData(1%2C1%2C1%2C1).data%3Bdocument.title%3D(p%5B0%5D%3D%3D%3D255%26%26p%5B1%5D%3D%3D%3D0%26%26p%5B2%5D%3D%3D%3D0%26%26p%5B3%5D%3D%3D%3D255%26%266*7%3D%3D%3D42)%3F%22HangoverCanvas42%22%3A%22FAIL%22%3B%3C%2Fscript%3E'
           printf 'mode\tresult\n' > /out/outcomes.tsv
           for mode in gui-local-baseline gui-local-lazy headless-local-lazy; do
