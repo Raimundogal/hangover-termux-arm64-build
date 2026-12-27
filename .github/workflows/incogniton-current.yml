@@ -34,7 +34,49 @@ jobs:
           echo "b667ceb3764fa59503a789171ecb96c08a01f998052ac1831e0a8d6bbbd6ecef  incoming/installer.exe" | sha256sum -c | tee evidence/current-installer-match.txt
           sudo apt-get update
           sudo apt-get install -y innoextract osslsigncode python3-pefile
-          osslsigncode verify -CAfile /etc/ssl/certs/ca-certificates.crt -in incoming/installer.exe > evidence/authenticode.txt 2>&1 || { cat evidence/authenticode.txt; exit 1; }
+          # Sectigo EV code-signing cross-certificate, from its official KB:
+          # https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots
+          # Never trust a certificate taken from the installer as a new root.
+          mkdir -p incoming/cert-check
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://support.sectigo.com/sfc/servlet.shepherd/version/download/068Ui000013AcrP' || curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://comodoca.my.salesforce.com/sfc/p/1N000002Ljih/a/Ui00000Po2l1/9zoKIeuZHGyaFbkcW73uyrS16mq_NMnmUXXMx6Yxjlw'
+          file incoming/cert-check/sectigo-download | tee evidence/sectigo-download-type.txt
+          sha256sum incoming/cert-check/sectigo-download > evidence/sectigo-download-sha256.txt
+          python3 - <<'PY'
+          import io, pathlib, re, subprocess, zipfile
+          base = pathlib.Path('incoming/cert-check')
+          raw = (base/'sectigo-download').read_bytes()
+          candidates = [raw]
+          if zipfile.is_zipfile(io.BytesIO(raw)):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for member in z.infolist():
+                      if not member.is_dir() and 0 < member.file_size <= 1024*1024:
+                          candidates.append(z.read(member))
+          selected = set()
+          for candidate in candidates:
+              blocks = re.findall(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', candidate, re.S)
+              for block in blocks or [candidate]:
+                  for fmt in ('PEM', 'DER'):
+                      p = subprocess.run(['openssl','x509','-inform',fmt,'-outform','PEM'],input=block,capture_output=True)
+                      if p.returncode:
+                          continue
+                      pem = p.stdout
+                      s = subprocess.check_output(['openssl','x509','-noout','-subject','-issuer','-nameopt','RFC2253'],input=pem,text=False).decode()
+                      if ('subject=CN=Sectigo Public Code Signing Root R46,' in s
+                          and 'issuer=CN=USERTrust RSA Certification Authority,' in s):
+                          selected.add(pem)
+                      break
+          if len(selected) != 1:
+              raise SystemExit(f'Expected exactly one distinct R46/USERTrust cross-certificate, found {len(selected)}')
+          (base/'r46-cross.pem').write_bytes(selected.pop())
+          PY
+          openssl x509 -in incoming/cert-check/r46-cross.pem -noout -subject -issuer -serial -dates -fingerprint -sha256 | tee evidence/sectigo-cross-certificate.txt
+          # Require cryptographic chaining to the pre-existing system trust store.
+          # No -partial_chain, no self-signed root addition, no system trust changes.
+          openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem | tee evidence/sectigo-cross-verify.txt
+          cat /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem > incoming/cert-check/temporary-ca.pem
+          osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in incoming/installer.exe > evidence/authenticode.txt 2>&1 || { cat evidence/authenticode.txt; exit 1; }
+          grep -q 'Signature verification: ok' evidence/authenticode.txt
+          grep -q 'WorkingGreen B.V.' evidence/authenticode.txt
           cat evidence/authenticode.txt
           innoextract --list incoming/installer.exe > evidence/installer-list.txt 2>&1 || { cat evidence/installer-list.txt; exit 1; }
       - name: Prepare disposable Bionic ARM64 image
