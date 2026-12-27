@@ -1,4 +1,4 @@
-name: Hangover 11.16 f322 Chromium x64 smoke
+name: Hangover 11.16 Chromium sandbox compatibility diagnosis
 on:
   push:
     branches:
@@ -59,14 +59,13 @@ jobs:
           chrome="$HOME/chrome-win64/chrome.exe"
           page='data:text/html,%3Ctitle%3EHangoverLocalProbe%3C%2Ftitle%3E%3Ch1%3EHangoverLocalProbe%3C%2Fh1%3E'
           printf 'mode\tresult\n' > /out/outcomes.tsv
-          for mode in headless-software gui-software gui-default; do
+          for mode in headless-local-nosandbox gui-local-nosandbox; do
             case "$mode" in
-              headless-software) set -- --headless --disable-gpu ;;
-              gui-software) set -- --disable-gpu ;;
-              gui-default) set -- ;;
+              headless-local-nosandbox) set -- --headless --disable-gpu --no-sandbox ;;
+              gui-local-nosandbox) set -- --disable-gpu --no-sandbox ;;
             esac
             profile="$WINEPREFIX/drive_c/cft-$mode"
-            hangover-wine "$chrome" "--user-data-dir=C:\\cft-$mode" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --enable-logging=stderr "$@" "$page" > "/out/$mode.log" 2>&1 &
+            hangover-wine "$chrome" "--user-data-dir=C:\\cft-$mode" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --proxy-server=127.0.0.1:9 --enable-logging=stderr "$@" "$page" > "/out/$mode.log" 2>&1 &
             launcher=$!
             result=NO_DEVTOOLS
             for i in $(seq 1 90); do
@@ -84,6 +83,18 @@ jobs:
             done
             printf '%s\t%s\n' "$mode" "$result" | tee -a /out/outcomes.tsv
             ps -ef > "/out/$mode-processes.txt" || true
+            if ! kill -0 "$launcher" 2>/dev/null; then
+              set +e
+              wait "$launcher"
+              rc=$?
+              set -e
+              printf 'launcher_exit=%s\n' "$rc" | tee "/out/$mode-exit.txt"
+            fi
+            find "$profile" -maxdepth 4 -type f \( -name '*.dmp' -o -name DevToolsActivePort \) -print > "/out/$mode-debug-files.txt" 2>/dev/null || true
+            if [ -d "$profile/Crashpad/reports" ]; then
+              mkdir -p "/out/$mode-crashpad"
+              cp -a "$profile/Crashpad/reports/." "/out/$mode-crashpad/" || true
+            fi
             kill "$launcher" 2>/dev/null || true
             timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
             tail -n 35 "/out/$mode.log" || true
@@ -98,7 +109,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: chromium-arm64-bionic-evidence
+          name: chromium-sandbox-diagnostic-evidence
           path: evidence/
           retention-days: 7
           if-no-files-found: warn
