@@ -172,16 +172,7 @@ jobs:
           # Success here means collection completed, not successful Wine execution.
           # Technical success is defined exclusively by the per-case 0/42 results.
           test "$(wc -l < evidence/comparison.tsv)" -eq 2
-          grep -Eq '^candidate-11\.16[[:space:]]+stock[[:space:]]+0[[:space:]]+0[[:space:]]+42
-      - name: Preserve the comparison and all bounded logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: hangover-bionic-comparison-evidence
-          path: evidence/
-          retention-days: 7
-          if-no-files-found: warn
- evidence/comparison.tsv
+          awk -F '\t' 'NR==2 && $3==0 && $4==0 && $5==42 {ok=1} END {exit !ok}' evidence/comparison.tsv
       - name: Preserve the comparison and all bounded logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
