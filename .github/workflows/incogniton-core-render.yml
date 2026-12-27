@@ -1,0 +1,206 @@
+name: Incogniton official core 157 verified signature and offline rendering
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-core-render.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 52009178122
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Pin official archive and verify both main Authenticode signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          cp incoming/SHA256SUMS evidence/
+          url='https://www.incogniton.com/157IncognitonWindows64Browser'
+          printf '%s\n' "$url" > evidence/core-source.txt
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 1 --max-time 300 --max-filesize 450000000 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o browser.zip "$url"
+          echo 'e68e8a5430cedad918fd0537bd817cd420dab8c079c2e0b60e78189e71704a4a  browser.zip' | sha256sum -c | tee evidence/core-hash-check.txt
+          sha256sum browser.zip > evidence/core-archive-sha256.txt
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+          root=pathlib.Path('extracted')
+          root.mkdir()
+          with zipfile.ZipFile('browser.zip') as z:
+              if len(z.infolist())>50000 or sum(i.file_size for i in z.infolist())>2500000000:
+                  raise SystemExit('archive too large')
+              for i in z.infolist():
+                  name=pathlib.PurePosixPath(i.filename.replace('\\','/'))
+                  if name.is_absolute() or '..' in name.parts or ':' in str(name):
+                      raise SystemExit('invalid archive path')
+                  target=root.joinpath(*name.parts)
+                  if i.is_dir():
+                      target.mkdir(parents=True,exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True,exist_ok=True)
+                      with z.open(i) as s,target.open('wb') as d:
+                          shutil.copyfileobj(s,d)
+          matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()=='chrome.exe']
+          assert len(matches)==1
+          folder=matches[0].parent
+          assert (folder/'chrome.dll').is_file()
+          shutil.copytree(folder,'incoming/core157')
+          PY
+          echo '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5  incoming/core157/chrome.exe' | sha256sum -c
+          echo '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19  incoming/core157/chrome.dll' | sha256sum -c
+          sudo apt-get update
+          sudo apt-get install -y osslsigncode
+          # Sectigo EV code-signing cross-certificate, from its official KB:
+          # https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots
+          # Never trust a certificate taken from the installer as a new root.
+          mkdir -p incoming/cert-check
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://support.sectigo.com/sfc/servlet.shepherd/version/download/068Ui000013AcrP' || curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://comodoca.my.salesforce.com/sfc/p/1N000002Ljih/a/Ui00000Po2l1/9zoKIeuZHGyaFbkcW73uyrS16mq_NMnmUXXMx6Yxjlw'
+          file incoming/cert-check/sectigo-download | tee evidence/sectigo-download-type.txt
+          sha256sum incoming/cert-check/sectigo-download > evidence/sectigo-download-sha256.txt
+          python3 - <<'PY'
+          import io, pathlib, re, subprocess, zipfile
+          base = pathlib.Path('incoming/cert-check')
+          raw = (base/'sectigo-download').read_bytes()
+          candidates = [raw]
+          if zipfile.is_zipfile(io.BytesIO(raw)):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for member in z.infolist():
+                      if not member.is_dir() and 0 < member.file_size <= 1024*1024:
+                          candidates.append(z.read(member))
+          selected = set()
+          for candidate in candidates:
+              blocks = re.findall(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', candidate, re.S)
+              for block in blocks or [candidate]:
+                  for fmt in ('PEM', 'DER'):
+                      p = subprocess.run(['openssl','x509','-inform',fmt,'-outform','PEM'],input=block,capture_output=True)
+                      if p.returncode:
+                          continue
+                      pem = p.stdout
+                      s = subprocess.check_output(['openssl','x509','-noout','-subject','-issuer','-nameopt','RFC2253'],input=pem,text=False).decode()
+                      if ('subject=CN=Sectigo Public Code Signing Root R46,' in s
+                          and 'issuer=CN=USERTrust RSA Certification Authority,' in s):
+                          selected.add(pem)
+                      break
+          if len(selected) != 1:
+              raise SystemExit(f'Expected exactly one distinct R46/USERTrust cross-certificate, found {len(selected)}')
+          (base/'r46-cross.pem').write_bytes(selected.pop())
+          PY
+          openssl x509 -in incoming/cert-check/r46-cross.pem -noout -subject -issuer -serial -dates -fingerprint -sha256 | tee evidence/sectigo-cross-certificate.txt
+          # Require cryptographic chaining to the pre-existing system trust store.
+          # No -partial_chain, no self-signed root addition, no system trust changes.
+          openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem | tee evidence/sectigo-cross-verify.txt
+          cat /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem > incoming/cert-check/temporary-ca.pem
+          for bin in chrome.exe chrome.dll; do
+            osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in "incoming/core157/$bin" > "evidence/$bin-authenticode.txt" 2>&1 || { cat "evidence/$bin-authenticode.txt"; exit 1; }
+            grep -q 'Signature verification: ok' "evidence/$bin-authenticode.txt"
+            grep -q 'WorkingGreen B.V.' "evidence/$bin-authenticode.txt"
+            echo "SIGNATURE_OK=$bin" | tee -a evidence/core-signatures.txt
+          done
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y /setup/*.deb xorg-server-xvfb curl
+          apt-get install -y xorg-xwininfo || true
+          apt-get install -y imagemagick || true
+          hangover-wine --version
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-core-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-core157-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Compare official Incogniton core 157 with isolated local rendering
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > incoming/chromium.sh <<'SCRIPT'
+          set -eu
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1024x768x24 -nolisten tcp > /out/xvfb.log 2>&1 &
+          export DISPLAY=:77 WINEPREFIX="$HOME/chromium-smoke"
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll
+          export WINEDEBUG=+timestamp,+seh
+          sleep 2
+          hangover-wine --version
+          timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
+          cp -a /incoming/core157 "$HOME/core157"
+          chrome="$HOME/core157/chrome.exe"
+          page='data:text/html,%3Ctitle%3EPending%3C%2Ftitle%3E%3Ccanvas%20id%3D%22c%22%20width%3D%228%22%20height%3D%228%22%3E%3C%2Fcanvas%3E%3Cscript%3Econst%20g%3Ddocument.getElementById(%22c%22).getContext(%222d%22)%3Bg.fillStyle%3D%22%23ff0000%22%3Bg.fillRect(0%2C0%2C8%2C8)%3Bconst%20p%3Dg.getImageData(1%2C1%2C1%2C1).data%3Bdocument.title%3D(p%5B0%5D%3D%3D%3D255%26%26p%5B1%5D%3D%3D%3D0%26%26p%5B2%5D%3D%3D%3D0%26%26p%5B3%5D%3D%3D%3D255%26%266*7%3D%3D%3D42)%3F%22HangoverCanvas42%22%3A%22FAIL%22%3B%3C%2Fscript%3E'
+          printf 'mode\tresult\n' > /out/outcomes.tsv
+          for mode in gui-local-baseline gui-local-lazy headless-local-lazy; do
+            case "$mode" in
+              headless-local-lazy) set -- --headless --disable-gpu --disable-features=EagerlyResolveCoreDllsImports ;;
+              gui-local-lazy) set -- --disable-gpu --disable-features=EagerlyResolveCoreDllsImports ;;
+              gui-local-baseline) set -- --disable-gpu ;;
+            esac
+            profile="$WINEPREFIX/drive_c/core157-$mode"
+            hangover-wine "$chrome" "--user-data-dir=C:\\core157-$mode" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --enable-logging=stderr "$@" "$page" > "/out/$mode.log" 2>&1 &
+            launcher=$!
+            result=NO_DEVTOOLS
+            for i in $(seq 1 90); do
+              if [ -s "$profile/DevToolsActivePort" ]; then
+                port="$(head -n 1 "$profile/DevToolsActivePort" | tr -d '\r')"
+                if curl -fsS --max-time 2 "http://127.0.0.1:$port/json/list" > "/out/$mode-targets.json" 2>/dev/null; then
+                  result=DEVTOOLS_ONLY
+                  if grep -q '"title": "HangoverCanvas42"' "/out/$mode-targets.json"; then
+                    result=CANVAS_OK
+                    break
+                  fi
+                fi
+              fi
+              sleep 1
+            done
+            printf '%s\t%s\n' "$mode" "$result" | tee -a /out/outcomes.tsv
+            ps -ef > "/out/$mode-processes.txt" || true
+            if ! kill -0 "$launcher" 2>/dev/null; then
+              set +e
+              wait "$launcher"
+              rc=$?
+              set -e
+              printf 'launcher_exit=%s\n' "$rc" | tee "/out/$mode-exit.txt"
+            fi
+            find "$profile" -maxdepth 4 -type f \( -name '*.dmp' -o -name DevToolsActivePort \) -print > "/out/$mode-debug-files.txt" 2>/dev/null || true
+            kill "$launcher" 2>/dev/null || true
+            timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+            tail -n 35 "/out/$mode.log" || true
+          done
+          cat /out/outcomes.tsv
+          grep -q '^gui-local-lazy[[:space:]]CANVAS_OK$' /out/outcomes.tsv
+          SCRIPT
+          chmod a+r incoming/chromium.sh
+          chmod a+w evidence
+          timeout -k 5s 720s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-core157-local bash /incoming/chromium.sh 2>&1 | tee evidence/container.log
+      - name: Preserve test results only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: incogniton-core-157-offline-render-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
