@@ -431,6 +431,13 @@ jobs:
           export DISPLAY=:77 WINEPREFIX="$HOME/chromium-smoke"
           export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll
           export WINEDEBUG=+timestamp,+seh
+          # The Termux image login entrypoint clears arbitrary Docker environment variables.
+          export CASE_MODE="$(cat /incoming/case-mode.txt)"
+          export HANGOVER_PE_RO_CACHE="$(cat /incoming/cache-mode.txt)"
+          case "$CASE_MODE:$HANGOVER_PE_RO_CACHE" in
+            baseline:0|candidate-off:0|candidate-on:1) ;;
+            *) echo "Invalid test configuration"; exit 91 ;;
+          esac
           printf "CASE=%s CACHE=%s\n" "$CASE_MODE" "$HANGOVER_PE_RO_CACHE" | tee /out/case.txt
           sleep 2
           hangover-wine --version
@@ -444,9 +451,11 @@ jobs:
           printf '%s  %s\n' '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19' "$HOME/core157/$(cat /out/chrome.dll-relative-path.txt)" | sha256sum -c | tee /out/source-after-dll.txt
           exit "$rc"
           SCRIPT
-          chmod a+r incoming/chromium.sh incoming/cycles.py
+          printf '%s\n' "$CASE_MODE" > incoming/case-mode.txt
+          printf '%s\n' "$HANGOVER_PE_RO_CACHE" > incoming/cache-mode.txt
+          chmod a+r incoming/chromium.sh incoming/cycles.py incoming/case-mode.txt incoming/cache-mode.txt
           chmod a+w evidence
-          timeout -k 5s 1400s docker run --rm --network none -e CASE_MODE -e HANGOVER_PE_RO_CACHE --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-core157-local bash /incoming/chromium.sh 2>&1 | tee evidence/container.log
+          timeout -k 5s 1400s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-core157-local bash /incoming/chromium.sh 2>&1 | tee evidence/container.log
       - name: Preserve test results only
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
