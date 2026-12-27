@@ -78,7 +78,17 @@ jobs:
           grep -q 'Signature verification: ok' evidence/authenticode.txt
           grep -q 'WorkingGreen B.V.' evidence/authenticode.txt
           cat evidence/authenticode.txt
-          innoextract --list incoming/installer.exe > evidence/installer-list.txt 2>&1 || { cat evidence/installer-list.txt; exit 1; }
+          # Innoextract 1.9 cannot parse Inno Setup 6.3.0 (run 52109002031).
+          # Listing is diagnostic, not an authenticity gate; signature/hash above are mandatory.
+          if innoextract --list incoming/installer.exe > evidence/installer-list.txt 2>&1; then
+            echo INNOEXTRACT_LIST_OK | tee evidence/installer-list-status.txt
+          else
+            rc=$?
+            cat evidence/installer-list.txt
+            printf 'INNOEXTRACT_LIST_UNSUPPORTED_EXIT=%s\n' "$rc" | tee evidence/installer-list-status.txt
+            grep -q 'detected setup version: 6.3.0' evidence/installer-list.txt
+            grep -q 'Stream error while parsing setup headers' evidence/installer-list.txt
+          fi
       - name: Prepare disposable Bionic ARM64 image
         shell: bash
         run: |
