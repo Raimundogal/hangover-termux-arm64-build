@@ -93,14 +93,31 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cat > incoming/Dockerfile <<'DOCKER'
-          FROM termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
-          COPY *.deb /tmp/hangover/
-          RUN apt-get update && apt-get install -y x11-repo && apt-get update && apt-get install -y /tmp/hangover/*.deb xorg-server-xvfb && rm -rf /tmp/hangover
-          RUN apt-get install -y xorg-xwininfo || true
-          RUN apt-get install -y imagemagick || true
-          DOCKER
-          docker build --platform linux/arm64 -t hangover-original-local incoming 2>&1 | tee evidence/image.log
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y xorg-xwininfo || true
+          apt-get install -y imagemagick || true
+          hangover-wine --version
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
       - name: Install original application and inspect first window without network or accounts
         shell: bash
         run: |
