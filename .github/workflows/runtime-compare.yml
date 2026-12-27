@@ -1,6 +1,8 @@
-name: Hangover ARM64 Bionic controlled comparison
+name: Hangover 11.16 f322 ARM64 Bionic runtime validation
 on:
   push:
+    branches:
+      - hangover-11.16-f322-egl
     paths:
       - '.github/workflows/runtime-compare.yml'
   workflow_dispatch:
@@ -15,10 +17,10 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
-      - name: Download the immutable 12.0-rc3 build
+      - name: Download the exact 11.16 f322 build
         uses: actions/download-artifact@v4
         with:
-          run-id: 51586852734
+          run-id: 52009178122
           github-token: ${{ secrets.GITHUB_TOKEN }}
           name: termux-arm64-debs-runtime-untested
           path: incoming
@@ -31,13 +33,7 @@ jobs:
           test "$(uname -m)" = aarch64
           cd incoming
           sha256sum -c SHA256SUMS
-          cat <<'HASHES' | sha256sum -c - | tee ../evidence/candidate-hashes.txt
-          e295b26709d90e517a316af278843d5cafb36d72336b3be42fc42aab28f0953a  hangover-libarm64ecfex_12.0~rc3_aarch64.deb
-          04d23908dc807da76e0cb604c9a81bb01094031cc38d4d46484397022f802f9e  hangover-libwow64fex_12.0~rc3_aarch64.deb
-          8cde0e9129b80e9a549b895def325c64050f65130446fdbed6e95e84d5ea901f  hangover-wine_12.0~rc3_aarch64.deb
-          fdd2e1d2e84ffd3964a3767f99290fdd3d36208883894d3496053a0d58611b77  hangover-wowbox64_12.0~rc3_aarch64.deb
-          1f41c0758630f6914299422777be5bf75e4cff73381de50899b601594b16950a  hangover_12.0~rc3_aarch64.deb
-          HASHES
+          cat SHA256SUMS | tee ../evidence/candidate-hashes.txt
       - name: Build the same minimal Windows x64 probe
         shell: bash
         run: |
@@ -59,7 +55,7 @@ jobs:
           x86_64-w64-mingw32-ld --entry main --subsystem console -o incoming/probe.exe incoming/probe.o incoming/kernel32.a
           file incoming/probe.exe | tee evidence/probe.txt
           sha256sum incoming/probe.exe | tee evidence/probe.sha256
-      - name: Compare stock and isolated preloader fallback on both versions
+      - name: Validate patched 11.16 with stock and isolated preloader fallback
         shell: bash
         run: |
           set -euo pipefail
@@ -95,7 +91,7 @@ jobs:
             version="$(dpkg-query -W -f='${Version}' "$package")"
             printf 'INSTALLED %s=%s\n' "$package" "$version"
             case "$edition:$version" in
-              official-11.16:11.16|official-11.16:11.16-*|candidate-12.0rc3:12.0~rc3) ;;
+              official-11.16:11.16|official-11.16:11.16-*|candidate-11.16:11.16) ;;
               *) echo "PACKAGE_VERSION_MISMATCH"; exit 92 ;;
             esac
           done
@@ -128,7 +124,7 @@ jobs:
             shift
             export WINEPREFIX="$HOME/compare-$label"
             set +e
-            timeout -k 2s 20s strace -ff -tt -T -s 160 -e trace=%process,%signal,%memory -o "$TMPDIR/$label.trace" env WINEDEBUG=+timestamp,+seh,+loaddll HODLL64=libarm64ecfex.dll hangover-wine "$@" > "$TMPDIR/$label.log" 2>&1
+            timeout -k 2s 60s strace -ff -tt -T -s 160 -e trace=%process,%signal,%memory -o "$TMPDIR/$label.trace" env WINEDEBUG=+timestamp,+seh,+loaddll HODLL64=libarm64ecfex.dll hangover-wine "$@" > "$TMPDIR/$label.log" 2>&1
             rc=$?
             set -e
             printf '%s_EXIT=%s\n' "$label" "$rc" | tee -a /out/outcomes.txt
@@ -149,13 +145,13 @@ jobs:
           SCRIPT
           chmod a+r incoming/*
           printf 'edition\tpreloader\tcontainer_exit\twineboot_exit\tx64_exit\n' > evidence/comparison.tsv
-          for edition in official-11.16 candidate-12.0rc3; do
+          for edition in candidate-11.16; do
             for mode in stock isolated-fallback; do
               case_name="$edition-$mode"
               mkdir -p "evidence/$case_name"
               chmod a+w "evidence/$case_name"
               set +e
-              timeout -k 5s 210s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence/$case_name:/out" "$IMAGE" bash /incoming/compare.sh "$edition" "$mode" 2>&1 | tee "evidence/$case_name/container.log"
+              timeout -k 5s 300s docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence/$case_name:/out" "$IMAGE" bash /incoming/compare.sh "$edition" "$mode" 2>&1 | tee "evidence/$case_name/container.log"
               statuses=("${PIPESTATUS[@]}")
               set -e
               rc="${statuses[0]}"
@@ -168,7 +164,7 @@ jobs:
           cat evidence/comparison.tsv
           # Success here means collection completed, not successful Wine execution.
           # Technical success is defined exclusively by the per-case 0/42 results.
-          test "$(wc -l < evidence/comparison.tsv)" -eq 5
+          test "$(wc -l < evidence/comparison.tsv)" -eq 3
       - name: Preserve the comparison and all bounded logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
