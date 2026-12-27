@@ -1,0 +1,332 @@
+name: Incogniton original PE data-only shared backing feasibility
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-core-shared-backing-proof.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 52009178122
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Pin official archive and verify both main Authenticode signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          cp incoming/SHA256SUMS evidence/
+          url='https://www.incogniton.com/157IncognitonWindows64Browser'
+          printf '%s\n' "$url" > evidence/core-source.txt
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 1 --max-time 300 --max-filesize 450000000 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o browser.zip "$url"
+          echo 'e68e8a5430cedad918fd0537bd817cd420dab8c079c2e0b60e78189e71704a4a  browser.zip' | sha256sum -c | tee evidence/core-hash-check.txt
+          sha256sum browser.zip > evidence/core-archive-sha256.txt
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+          root=pathlib.Path('extracted')
+          root.mkdir()
+          with zipfile.ZipFile('browser.zip') as z:
+              if len(z.infolist())>50000 or sum(i.file_size for i in z.infolist())>2500000000:
+                  raise SystemExit('archive too large')
+              for i in z.infolist():
+                  name=pathlib.PurePosixPath(i.filename.replace('\\','/'))
+                  if name.is_absolute() or '..' in name.parts or ':' in str(name):
+                      raise SystemExit('invalid archive path')
+                  target=root.joinpath(*name.parts)
+                  if i.is_dir():
+                      target.mkdir(parents=True,exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True,exist_ok=True)
+                      with z.open(i) as s,target.open('wb') as d:
+                          shutil.copyfileobj(s,d)
+          for name in ('chrome.exe','chrome.dll'):
+              matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()==name]
+              if len(matches)!=1:
+                  raise SystemExit(f'Expected one {name}, got {len(matches)}')
+              rel=matches[0].relative_to(root).as_posix()
+              pathlib.Path('evidence',name+'-relative-path.txt').write_text(rel+'\n')
+          # Preserve the whole distribution including the versioned DLL subtree.
+          shutil.copytree(root,'incoming/core157')
+          PY
+          exe="incoming/core157/$(cat evidence/chrome.exe-relative-path.txt)"
+          dll="incoming/core157/$(cat evidence/chrome.dll-relative-path.txt)"
+          printf '%s  %s\n' '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5' "$exe" | sha256sum -c
+          printf '%s  %s\n' '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19' "$dll" | sha256sum -c
+          sudo apt-get update
+          sudo apt-get install -y osslsigncode
+          # Sectigo EV code-signing cross-certificate, from its official KB:
+          # https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots
+          # Never trust a certificate taken from the installer as a new root.
+          mkdir -p incoming/cert-check
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://support.sectigo.com/sfc/servlet.shepherd/version/download/068Ui000013AcrP' || curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://comodoca.my.salesforce.com/sfc/p/1N000002Ljih/a/Ui00000Po2l1/9zoKIeuZHGyaFbkcW73uyrS16mq_NMnmUXXMx6Yxjlw'
+          file incoming/cert-check/sectigo-download | tee evidence/sectigo-download-type.txt
+          sha256sum incoming/cert-check/sectigo-download > evidence/sectigo-download-sha256.txt
+          python3 - <<'PY'
+          import io, pathlib, re, subprocess, zipfile
+          base = pathlib.Path('incoming/cert-check')
+          raw = (base/'sectigo-download').read_bytes()
+          candidates = [raw]
+          if zipfile.is_zipfile(io.BytesIO(raw)):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for member in z.infolist():
+                      if not member.is_dir() and 0 < member.file_size <= 1024*1024:
+                          candidates.append(z.read(member))
+          selected = set()
+          for candidate in candidates:
+              blocks = re.findall(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', candidate, re.S)
+              for block in blocks or [candidate]:
+                  for fmt in ('PEM', 'DER'):
+                      p = subprocess.run(['openssl','x509','-inform',fmt,'-outform','PEM'],input=block,capture_output=True)
+                      if p.returncode:
+                          continue
+                      pem = p.stdout
+                      s = subprocess.check_output(['openssl','x509','-noout','-subject','-issuer','-nameopt','RFC2253'],input=pem,text=False).decode()
+                      if ('subject=CN=Sectigo Public Code Signing Root R46,' in s
+                          and 'issuer=CN=USERTrust RSA Certification Authority,' in s):
+                          selected.add(pem)
+                      break
+          if len(selected) != 1:
+              raise SystemExit(f'Expected exactly one distinct R46/USERTrust cross-certificate, found {len(selected)}')
+          (base/'r46-cross.pem').write_bytes(selected.pop())
+          PY
+          openssl x509 -in incoming/cert-check/r46-cross.pem -noout -subject -issuer -serial -dates -fingerprint -sha256 | tee evidence/sectigo-cross-certificate.txt
+          # Require cryptographic chaining to the pre-existing system trust store.
+          # No -partial_chain, no self-signed root addition, no system trust changes.
+          openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem | tee evidence/sectigo-cross-verify.txt
+          cat /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem > incoming/cert-check/temporary-ca.pem
+          for bin in chrome.exe chrome.dll; do
+            target="incoming/core157/$(cat "evidence/$bin-relative-path.txt")"
+            osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in "$target" > "evidence/$bin-authenticode.txt" 2>&1 || { cat "evidence/$bin-authenticode.txt"; exit 1; }
+            grep -q 'Signature verification: ok' "evidence/$bin-authenticode.txt"
+            grep -q 'WorkingGreen B.V.' "evidence/$bin-authenticode.txt"
+            echo "SIGNATURE_OK=$bin" | tee -a evidence/core-signatures.txt
+          done
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y /setup/*.deb xorg-server-xvfb curl python
+          apt-get install -y xorg-xwininfo || true
+          apt-get install -y imagemagick || true
+          hangover-wine --version
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-core-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-core157-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-core157-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Data-only proof of page-aligned shared backing in Bionic ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > incoming/proof.py <<'PY_PROOF'
+          #!/usr/bin/env python3
+          """Data-only test of page-aligned shared backing; never executes or modifies PE bytes."""
+          import ctypes, fcntl, hashlib, json, mmap, os, pathlib, re, struct, subprocess, sys, tempfile, time
+          PAGE=os.sysconf('SC_PAGE_SIZE')
+          N=4
+          def align(n): return (n+PAGE-1)//PAGE*PAGE
+          def sections(path):
+              with open(path,'rb') as f:
+                  assert f.read(2)==b'MZ'
+                  f.seek(60); off=struct.unpack('<I',f.read(4))[0]
+                  f.seek(off); assert f.read(4)==b'PE\x00\x00'
+                  machine,count,_,_,_,sz,_=struct.unpack('<HHIIIHH',f.read(20))
+                  opt=f.read(sz)
+                  assert machine==0x8664 and struct.unpack_from('<H',opt)[0]==0x20b
+                  rows=[]
+                  for i in range(count):
+                      name,vs,rva,rs,raw,_,_,_,_,flags=struct.unpack('<8sIIIIIIHHI',f.read(40))
+                      name=name.rstrip(b'\0').decode()
+                      if name in ('.text','.rdata'):
+                          assert not flags & 0x80000000 and raw+rs<=os.path.getsize(path)
+                          rows.append(dict(name=name,offset=raw,size=rs,rva=rva,virtual_size=vs))
+                  assert {r['name'] for r in rows}=={'.text','.rdata'}
+                  return rows
+          def write_exact(fd, data):
+              v=memoryview(data)
+              while v:
+                  n=os.write(fd,v)
+                  assert n>0
+                  v=v[n:]
+          def build_data(source, layout, fd):
+              with open(source,'rb') as f:
+                  for r in layout:
+                      f.seek(r['offset'])
+                      left=r['size']
+                      while left:
+                          chunk=f.read(min(left,1024*1024))
+                          assert chunk
+                          write_exact(fd,chunk);left-=len(chunk)
+                      write_exact(fd,b'\0'*(align(r['size'])-r['size']))
+          def hash_fd(fd,total):
+              h=hashlib.sha256(); pos=0
+              while pos<total:
+                  chunk=os.pread(fd,min(1024*1024,total-pos),pos)
+                  assert chunk
+                  h.update(chunk);pos+=len(chunk)
+              return h.hexdigest()
+          def worker(mode,source,layoutstr,fd,total,idx):
+              layout=json.loads(layoutstr); total=int(total); idx=int(idx); fd=int(fd)
+              if mode=='anonymous':
+                  region=mmap.mmap(-1,total,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=mmap.PROT_READ|mmap.PROT_WRITE)
+                  with open(source,'rb') as f:
+                      pos=0
+                      for r in layout:
+                          f.seek(r['offset'])
+                          v=memoryview(region)[pos:pos+r['size']]
+                          try:
+                              got=f.readinto(v)
+                              assert got==r['size']
+                          finally: v.release()
+                          pos+=align(r['size'])
+              else:
+                  region=mmap.mmap(fd,total,access=mmap.ACCESS_COPY)
+              addr=ctypes.addressof(ctypes.c_char.from_buffer(region))
+              digest=hashlib.sha256(region).hexdigest()
+              original=region[0]
+              print(json.dumps({'pid':os.getpid(),'address':addr,'sha256':digest,'original_byte':original}),flush=True)
+              for command in sys.stdin:
+                  command=command.strip()
+                  if command=='mutate':
+                      region[0]=original^(idx+1)
+                      print(json.dumps({'mutated_byte':region[0]}),flush=True)
+                  elif command=='verify':
+                      assert region[0]==original^(idx+1)
+                      region[0]=original
+                      print(json.dumps({'restored_sha256':hashlib.sha256(region).hexdigest()}),flush=True)
+                  elif command=='quit': break
+                  else: raise RuntimeError('invalid command')
+              region.close()
+          def read_region(pid,addr,total):
+              header=None; stats={}; selected=[]
+              end=addr+total
+              with open(f'/proc/{pid}/smaps') as f:
+                  for line in f:
+                      m=re.match(r'^([0-9a-f]+)-([0-9a-f]+) ',line)
+                      if m:
+                          if header and header[0]<end and header[1]>addr: selected.append(stats)
+                          header=(int(m[1],16),int(m[2],16))
+                          stats={'mapping':line.strip(),'start':header[0],'end':header[1]}
+                      else:
+                          m=re.match(r'^(Size|Pss|Rss|Private_Dirty|Private_Clean|Shared_Dirty|Shared_Clean):\s+(\d+)',line)
+                          if m: stats[m[1]]=int(m[2])
+              if header and header[0]<end and header[1]>addr: selected.append(stats)
+              assert selected and selected[0]['start']<=addr and selected[-1]['end']>=end
+              return {'pid':pid,'address':addr,'exact_mapping':selected[0]['start']==addr and selected[-1]['end']==end,'pss_kib':sum(x.get('Pss',0) for x in selected),'private_dirty_kib':sum(x.get('Private_Dirty',0) for x in selected),'mappings':selected}
+          def readjson(p):
+              line=p.stdout.readline()
+              if not line: raise RuntimeError(f'worker {p.pid} exited {p.poll()}')
+              return json.loads(line)
+          def command(p,s):
+              p.stdin.write(s+'\n');p.stdin.flush()
+          def scenario(mode,source,layout,fd,total,expected):
+              ps=[]; ready=[]
+              try:
+                  for i in range(N):
+                      p=subprocess.Popen([sys.executable,__file__,'worker',mode,str(source),json.dumps(layout),str(fd),str(total),str(i)],pass_fds=(fd,),stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+                      ps.append(p); ready.append(readjson(p))
+                  assert all(r['sha256']==expected for r in ready)
+                  before=[read_region(r['pid'],r['address'],total) for r in ready]
+                  assert all(r['exact_mapping'] for r in before), 'mapping overlaps unrelated pages'
+                  for p in ps: command(p,'mutate')
+                  changed=[readjson(p)['mutated_byte'] for p in ps]
+                  assert all(b==r['original_byte']^(i+1) for i,(r,b) in enumerate(zip(ready,changed)))
+                  assert hash_fd(fd,total)==expected, 'backing changed unexpectedly'
+                  after=[read_region(r['pid'],r['address'],total) for r in ready]
+                  assert all(r['exact_mapping'] for r in after)
+                  for p in ps: command(p,'verify')
+                  assert all(readjson(p)['restored_sha256']==expected for p in ps)
+                  return {'mode':mode,'workers':N,'before':before,'after':after,'pss_kib':sum(x['pss_kib'] for x in before),'after_mutation_pss_kib':sum(x['pss_kib'] for x in after),'copy_on_write_isolated':True}
+              finally:
+                  for p in ps:
+                      try: command(p,'quit')
+                      except (OSError,ValueError): pass
+                  for p in ps:
+                      try: p.wait(timeout=10)
+                      except subprocess.TimeoutExpired: p.kill();p.wait()
+          def main(source,out,synthetic=False):
+              source=pathlib.Path(source); out=pathlib.Path(out);out.mkdir(parents=True,exist_ok=True)
+              if synthetic:
+                  src=source
+                  with src.open('wb') as f:
+                      f.write(b'X'*512)
+                      for i in range(16): f.write(bytes([i+1])*1024*1024)
+                  layout=[dict(name='synthetic',offset=512,size=16*1024*1024)]
+              else: layout=sections(source)
+              total=sum(align(r['size']) for r in layout)
+              with source.open('rb') as original: source_hash=hashlib.file_digest(original,'sha256').hexdigest()
+              # Prefer a sealed memfd; if Android/Bionic lacks it, use an unlinked, read-only
+              # temporary backing. Neither variant is executable or shipped.
+              fd=None; mode=None; tmp=None
+              try:
+                  fd=os.memfd_create('incogniton-pe-data-proof',getattr(os,'MFD_ALLOW_SEALING',2))
+                  build_data(source,layout,fd)
+                  seals=0x1|0x2|0x4|0x8  # Linux F_SEAL_SEAL/SHRINK/GROW/WRITE.
+                  fcntl.fcntl(fd,getattr(fcntl,'F_ADD_SEALS',1033),seals)
+                  assert fcntl.fcntl(fd,getattr(fcntl,'F_GET_SEALS',1034))&seals==seals
+                  mode='sealed-memfd'
+              except (AttributeError,OSError) as exc:
+                  if fd is not None: os.close(fd)
+                  fd,tmp=tempfile.mkstemp(prefix='pe-section-data-proof-')
+                  build_data(source,layout,fd);os.fsync(fd);os.fchmod(fd,0o400);os.close(fd)
+                  fd=os.open(tmp,os.O_RDONLY);os.unlink(tmp);tmp=None
+                  mode='unlinked-readonly-file'
+              try:
+                  assert os.fstat(fd).st_size==total
+                  expected=hash_fd(fd,total)
+                  report={'data_only':True,'source_sha256':source_hash,'page_size':PAGE,'layout':layout,'backing':mode,'backing_size_bytes':total,'backing_sha256':expected}
+                  report['anonymous']=scenario('anonymous',source,layout,fd,total,expected)
+                  report['shared']=scenario('shared',source,layout,fd,total,expected)
+                  report['reduction_pct']=100*(1-report['shared']['pss_kib']/report['anonymous']['pss_kib'])
+                  with source.open('rb') as original: report['source_unchanged']=hashlib.file_digest(original,'sha256').hexdigest()==source_hash
+                  (out/'shared-mapping-proof.json').write_text(json.dumps(report,indent=2)+'\n')
+                  print(json.dumps({k:v for k,v in report.items() if k not in ('anonymous','shared')}))
+                  print('PSS anonymous/shared KiB:',report['anonymous']['pss_kib'],report['shared']['pss_kib'])
+                  assert report['source_unchanged'] and report['reduction_pct']>60
+              finally:
+                  os.close(fd)
+                  if tmp: os.unlink(tmp)
+          if __name__=='__main__':
+              if sys.argv[1]=='worker': worker(*sys.argv[2:])
+              else: main(sys.argv[1],sys.argv[2],len(sys.argv)>3 and sys.argv[3]=='--synthetic')
+          PY_PROOF
+          chmod a+r incoming/proof.py
+          chmod a+w evidence
+          printf '%s\n' 'No vendor files are rewritten, no code is executed from the backing, no cache is exported.' > evidence/proof-scope.txt
+          timeout -k 5s 600s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-core157-local bash -c 'set -eu; mkdir -p "$TMPDIR"; python /incoming/proof.py "/incoming/core157/$(cat /out/chrome.dll-relative-path.txt)" /out' 2>&1 | tee evidence/container.log
+      - name: Preserve test results only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: incogniton-core-157-shared-backing-proof-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+
