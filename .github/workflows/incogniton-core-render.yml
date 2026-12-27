@@ -140,7 +140,7 @@ jobs:
           docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
           test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
           docker commit "$prep" hangover-core157-local | tee evidence/prepared-image-id.txt
-          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+          docker image inspect hangover-core157-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
       - name: Compare official Incogniton core 157 with isolated local rendering
         shell: bash
         run: |
