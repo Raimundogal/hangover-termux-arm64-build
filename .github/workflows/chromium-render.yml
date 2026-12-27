@@ -1,0 +1,117 @@
+name: Hangover 11.16 Chromium JavaScript and canvas validation
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/chromium-render.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 52009178122
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Verify packages and obtain official Chrome for Testing Win64
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          test "$(uname -m)" = aarch64
+          (cd incoming && sha256sum -c SHA256SUMS)
+          cp incoming/SHA256SUMS evidence/
+          url=https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-win64.zip
+          printf '%s\n' "$url" > evidence/chrome-source.txt
+          curl --fail --location --retry 2 "$url" -o chrome.zip
+          sha256sum chrome.zip | tee evidence/chrome-sha256.txt
+          unzip -q chrome.zip -d incoming
+          file incoming/chrome-win64/chrome.exe | tee evidence/chrome-file.txt
+          grep -q 'x86-64' evidence/chrome-file.txt
+      - name: Run local page under Wine and FEX, with disposable profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          docker pull --platform linux/arm64 "$IMAGE"
+          cat > incoming/chromium.sh <<'SCRIPT'
+          set -eu
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y /incoming/*.deb xorg-server-xvfb curl
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1024x768x24 -nolisten tcp > /out/xvfb.log 2>&1 &
+          export DISPLAY=:77 WINEPREFIX="$HOME/chromium-smoke"
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll
+          export WINEDEBUG=+timestamp,+seh
+          sleep 2
+          hangover-wine --version
+          timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
+          cp -a /incoming/chrome-win64 "$HOME/chrome-win64"
+          chrome="$HOME/chrome-win64/chrome.exe"
+          page='data:text/html,%3Ctitle%3EPending%3C%2Ftitle%3E%3Ccanvas%20id%3D%22c%22%20width%3D%228%22%20height%3D%228%22%3E%3C%2Fcanvas%3E%3Cscript%3Econst%20g%3Ddocument.getElementById(%22c%22).getContext(%222d%22)%3Bg.fillStyle%3D%22%23ff0000%22%3Bg.fillRect(0%2C0%2C8%2C8)%3Bconst%20p%3Dg.getImageData(1%2C1%2C1%2C1).data%3Bdocument.title%3D(p%5B0%5D%3D%3D%3D255%26%26p%5B1%5D%3D%3D%3D0%26%26p%5B2%5D%3D%3D%3D0%26%26p%5B3%5D%3D%3D%3D255%26%266*7%3D%3D%3D42)%3F%22HangoverCanvas42%22%3A%22FAIL%22%3B%3C%2Fscript%3E'
+          printf 'mode\tresult\n' > /out/outcomes.tsv
+          for mode in headless-local-lazy gui-local-lazy gui-default-lazy; do
+            case "$mode" in
+              headless-local-lazy) set -- --headless --disable-gpu --disable-features=EagerlyResolveCoreDllsImports ;;
+              gui-local-lazy) set -- --disable-gpu --disable-features=EagerlyResolveCoreDllsImports ;;
+              gui-default-lazy) set -- --disable-features=EagerlyResolveCoreDllsImports ;;
+            esac
+            profile="$WINEPREFIX/drive_c/cft-$mode"
+            hangover-wine "$chrome" "--user-data-dir=C:\\cft-$mode" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --proxy-server=127.0.0.1:9 --enable-logging=stderr "$@" "$page" > "/out/$mode.log" 2>&1 &
+            launcher=$!
+            result=NO_DEVTOOLS
+            for i in $(seq 1 90); do
+              if [ -s "$profile/DevToolsActivePort" ]; then
+                port="$(head -n 1 "$profile/DevToolsActivePort" | tr -d '\r')"
+                if curl -fsS --max-time 2 "http://127.0.0.1:$port/json/list" > "/out/$mode-targets.json" 2>/dev/null; then
+                  result=DEVTOOLS_ONLY
+                  if grep -q '"title": "HangoverCanvas42"' "/out/$mode-targets.json"; then
+                    result=CANVAS_OK
+                    break
+                  fi
+                fi
+              fi
+              sleep 1
+            done
+            printf '%s\t%s\n' "$mode" "$result" | tee -a /out/outcomes.tsv
+            ps -ef > "/out/$mode-processes.txt" || true
+            if ! kill -0 "$launcher" 2>/dev/null; then
+              set +e
+              wait "$launcher"
+              rc=$?
+              set -e
+              printf 'launcher_exit=%s\n' "$rc" | tee "/out/$mode-exit.txt"
+            fi
+            find "$profile" -maxdepth 4 -type f \( -name '*.dmp' -o -name DevToolsActivePort \) -print > "/out/$mode-debug-files.txt" 2>/dev/null || true
+            if [ -d "$profile/Crashpad/reports" ]; then
+              mkdir -p "/out/$mode-crashpad"
+              cp -a "$profile/Crashpad/reports/." "/out/$mode-crashpad/" || true
+            fi
+            kill "$launcher" 2>/dev/null || true
+            timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+            tail -n 35 "/out/$mode.log" || true
+          done
+          cat /out/outcomes.tsv
+          grep -q '^headless-local-lazy[[:space:]]CANVAS_OK$' /out/outcomes.tsv
+          grep -q '^gui-local-lazy[[:space:]]CANVAS_OK$' /out/outcomes.tsv
+          SCRIPT
+          chmod a+r incoming/chromium.sh
+          chmod a+w evidence
+          timeout -k 5s 720s docker run --rm --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" "$IMAGE" bash /incoming/chromium.sh 2>&1 | tee evidence/container.log
+      - name: Preserve test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: chromium-js-canvas-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
