@@ -1,0 +1,104 @@
+name: Hangover 11.16 f322 Chromium x64 smoke
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/chromium-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 52009178122
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: termux-arm64-debs-runtime-untested
+          path: incoming
+      - name: Verify packages and obtain official Chrome for Testing Win64
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          test "$(uname -m)" = aarch64
+          (cd incoming && sha256sum -c SHA256SUMS)
+          cp incoming/SHA256SUMS evidence/
+          url=https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-win64.zip
+          printf '%s\n' "$url" > evidence/chrome-source.txt
+          curl --fail --location --retry 2 "$url" -o chrome.zip
+          sha256sum chrome.zip | tee evidence/chrome-sha256.txt
+          unzip -q chrome.zip -d incoming
+          file incoming/chrome-win64/chrome.exe | tee evidence/chrome-file.txt
+          grep -q 'x86-64' evidence/chrome-file.txt
+      - name: Run local page under Wine and FEX, with disposable profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          docker pull --platform linux/arm64 "$IMAGE"
+          cat > incoming/chromium.sh <<'SCRIPT'
+          set -eu
+          apt-get update
+          apt-get install -y x11-repo
+          apt-get update
+          apt-get install -y /incoming/*.deb xorg-server-xvfb curl
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1024x768x24 -nolisten tcp > /out/xvfb.log 2>&1 &
+          export DISPLAY=:77 WINEPREFIX="$HOME/chromium-smoke"
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll
+          export WINEDEBUG=+timestamp,+seh,+loaddll
+          sleep 2
+          hangover-wine --version
+          timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
+          cp -a /incoming/chrome-win64 "$HOME/chrome-win64"
+          chrome="$HOME/chrome-win64/chrome.exe"
+          page='data:text/html,%3Ctitle%3EHangoverLocalProbe%3C%2Ftitle%3E%3Ch1%3EHangoverLocalProbe%3C%2Fh1%3E'
+          printf 'mode\tresult\n' > /out/outcomes.tsv
+          for mode in headless-software gui-software gui-default; do
+            case "$mode" in
+              headless-software) set -- --headless --disable-gpu ;;
+              gui-software) set -- --disable-gpu ;;
+              gui-default) set -- ;;
+            esac
+            profile="$WINEPREFIX/drive_c/cft-$mode"
+            hangover-wine "$chrome" "--user-data-dir=C:\\cft-$mode" --remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --enable-logging=stderr "$@" "$page" > "/out/$mode.log" 2>&1 &
+            launcher=$!
+            result=NO_DEVTOOLS
+            for i in $(seq 1 90); do
+              if [ -s "$profile/DevToolsActivePort" ]; then
+                port="$(head -n 1 "$profile/DevToolsActivePort" | tr -d '\r')"
+                if curl -fsS --max-time 2 "http://127.0.0.1:$port/json/list" > "/out/$mode-targets.json" 2>/dev/null; then
+                  result=DEVTOOLS_ONLY
+                  if grep -q '"title": "HangoverLocalProbe"' "/out/$mode-targets.json"; then
+                    result=PAGE_OK
+                    break
+                  fi
+                fi
+              fi
+              sleep 1
+            done
+            printf '%s\t%s\n' "$mode" "$result" | tee -a /out/outcomes.tsv
+            ps -ef > "/out/$mode-processes.txt" || true
+            kill "$launcher" 2>/dev/null || true
+            timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+            tail -n 35 "/out/$mode.log" || true
+          done
+          cat /out/outcomes.tsv
+          grep -q PAGE_OK /out/outcomes.tsv
+          SCRIPT
+          chmod a+r incoming/chromium.sh
+          chmod a+w evidence
+          timeout -k 5s 720s docker run --rm --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" "$IMAGE" bash /incoming/chromium.sh 2>&1 | tee evidence/container.log
+      - name: Preserve test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: chromium-arm64-bionic-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
