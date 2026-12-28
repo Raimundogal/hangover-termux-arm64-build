@@ -1,0 +1,1083 @@
+name: Hangover 11.16 ARM64EC range guard and Incogniton coexistence
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-ec-range-guard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-ec-range-guard-build
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+      TERMUX_COMMIT: 737ee7771f3e85983cd8a5c04c594841955f842c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare official Termux source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git init termux-packages
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TERMUX_COMMIT"
+          git -C termux-packages checkout --detach FETCH_HEAD
+          test "$(git -C termux-packages rev-parse HEAD)" = "$TERMUX_COMMIT"
+          cp -a recipe/. termux-packages/x11-packages/hangover-wine/
+          cat > termux-packages/x11-packages/hangover-wine/9000-pe-ro-cache.patch <<'PATCH_EOF'
+          --- a/server/mapping.c
+          +++ b/server/mapping.c
+          @@ -75,7 +75,9 @@
+               struct object   obj;             /* object header */
+               struct fd      *fd;              /* file descriptor of the mapped PE file */
+               struct file    *file;            /* temp file holding the shared data */
+          -    struct list     entry;           /* entry in global shared maps list */
+          +    struct list     entry;           /* entry in global shared maps list */
+          +    int             readonly_cache;  /* opt-in private COW image backing */
+          +    struct stat     source_stat;     /* identity/version of cached original */
+           };
+           
+           static void shared_map_dump( struct object *obj, int verbose );
+          @@ -465,7 +467,7 @@
+               struct shared_map *ptr;
+           
+               LIST_FOR_EACH_ENTRY( ptr, &shared_map_list, struct shared_map, entry )
+          -        if (is_same_file_fd( ptr->fd, fd ))
+          +        if (!ptr->readonly_cache && is_same_file_fd( ptr->fd, fd ))
+                       return (struct shared_map *)grab_object( ptr );
+               return NULL;
+           }
+          @@ -576,7 +578,136 @@
+               return 0;
+           }
+           
+          -/* allocate and fill the temp file for a shared PE image mapping */
+          +/* Experimental, opt-in, read-only backing for large unaligned PE sections.
+          + * Reuse wineserver's view lifetime tracking, never expose a writable backing
+          + * handle, and fall back to the original loader whenever this is unavailable. */
+          +#ifdef __linux__
+          +static int ro_cache_section( const IMAGE_SECTION_HEADER *sec, size_t map_size, off_t file_start )
+          +{
+          +    return (!memcmp( sec->Name, ".text\0\0", 8 ) || !memcmp( sec->Name, ".rdata\0", 8 )) &&
+          +           (sec->Characteristics & IMAGE_SCN_MEM_READ) &&
+          +           !(sec->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) &&
+          +           !(sec->VirtualAddress & page_mask) && (file_start & page_mask) &&
+          +           map_size >= 1024 * 1024;
+          +}
+          +
+          +static int same_ro_cache_source( const struct stat *a, const struct stat *b )
+          +{
+          +    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+          +           a->st_size == b->st_size &&
+          +           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+          +           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+          +}
+          +
+          +static void build_readonly_pe_cache( struct mapping *mapping, size_t align_mask, int fd,
+          +                                    IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+          +{
+          +    const char *enable = getenv( "HANGOVER_PE_RO_CACHE" );
+          +    struct shared_map *shared;
+          +    struct stat source, after, backing;
+          +    struct file *file;
+          +    unsigned int i, count = 0, selected[2], saved_error = get_error();
+          +    size_t map_size, file_size, cache_size = 0;
+          +    off_t read_pos;
+          +    int rw = -1, ro = -1;
+          +    char path[64], *buffer = NULL;
+          +    void *test;
+          +
+          +    if (!enable || strcmp( enable, "1" ) || host_page_mask != page_mask || align_mask != page_mask ||
+          +        mapping->image.machine != IMAGE_FILE_MACHINE_AMD64 ||
+          +        !(mapping->image.image_charact & IMAGE_FILE_DLL) ||
+          +        (mapping->image.image_flags & IMAGE_FLAGS_ImageMappedFlat) ||
+          +        fstat( fd, &source ) || source.st_size <= 0) return;
+          +
+          +    for (i = 0; i < nb_sec; i++)
+          +    {
+          +        get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+          +        if (!ro_cache_section( &sec[i], map_size, read_pos )) continue;
+          +        if (count == 2 || !file_size || read_pos < 0 ||
+          +            (file_pos_t)read_pos + file_size > (file_pos_t)source.st_size ||
+          +            (mem_size_t)sec[i].VirtualAddress + map_size > mapping->image.map_size) return;
+          +        selected[count++] = i;
+          +        if ((mem_size_t)sec[i].VirtualAddress + map_size > cache_size)
+          +            cache_size = sec[i].VirtualAddress + map_size;
+          +    }
+          +    if (count != 2 || cache_size > 512 * 1024 * 1024) return;
+          +
+          +    /* Only these two non-overlapping sections are admitted. */
+          +    if (!memcmp( sec[selected[0]].Name, sec[selected[1]].Name, 8 )) return;
+          +    get_section_sizes( &sec[selected[0]], align_mask, &map_size, &read_pos, &file_size );
+          +    if (sec[selected[0]].VirtualAddress + map_size > sec[selected[1]].VirtualAddress) return;
+          +
+          +    LIST_FOR_EACH_ENTRY( shared, &shared_map_list, struct shared_map, entry )
+          +    {
+          +        if (shared->readonly_cache && is_same_file_fd( shared->fd, mapping->fd ) &&
+          +            same_ro_cache_source( &shared->source_stat, &source ))
+          +        {
+          +            mapping->shared = (struct shared_map *)grab_object( shared );
+          +            mapping->image.image_flags |= IMAGE_FLAGS_PeReadOnlyCache;
+          +            return;
+          +        }
+          +    }
+          +
+          +    /* A sparse image-sized backing places each cached section at its RVA. */
+          +    if ((rw = create_temp_file( cache_size )) == -1) goto done;
+          +    if (fstat( rw, &backing ) || backing.st_size != cache_size) goto done;
+          +    if (!(buffer = malloc( 1024 * 1024 ))) goto done;
+          +    for (i = 0; i < count; i++)
+          +    {
+          +        IMAGE_SECTION_HEADER *s = &sec[selected[i]];
+          +        size_t left;
+          +        off_t write_pos = s->VirtualAddress;
+          +        get_section_sizes( s, align_mask, &map_size, &read_pos, &file_size );
+          +        left = file_size;
+          +        while (left)
+          +        {
+          +            size_t chunk = min( left, 1024 * 1024 );
+          +            ssize_t n = pread( fd, buffer, chunk, read_pos );
+          +            if (n <= 0 || pwrite( rw, buffer, n, write_pos ) != n) goto done;
+          +            read_pos += n;
+          +            write_pos += n;
+          +            left -= n;
+          +        }
+          +    }
+          +    if (fstat( fd, &after ) || !same_ro_cache_source( &source, &after )) goto done;
+          +
+          +    /* Reopen the unlinked backing read-only; close the only write descriptor. */
+          +    if (fchmod( rw, 0400 )) goto done;
+          +    snprintf( path, sizeof(path), "/proc/self/fd/%d", rw );
+          +    if ((ro = open( path, O_RDONLY | O_CLOEXEC )) == -1) goto done;
+          +    close( rw );
+          +    rw = -1;
+          +    /* Do not attempt to bypass a noexec filesystem or OS policy. */
+          +    test = mmap( NULL, page_mask + 1, PROT_READ | PROT_EXEC, MAP_PRIVATE, ro,
+          +                 sec[selected[0]].VirtualAddress );
+          +    if (test == MAP_FAILED) goto done;
+          +    munmap( test, page_mask + 1 );
+          +
+          +    file = create_file_for_fd( ro, FILE_GENERIC_READ, 0 );
+          +    ro = -1; /* create_file_for_fd consumes the descriptor even on error */
+          +    if (!file) goto done;
+          +    if (!(shared = alloc_object( &shared_map_ops )))
+          +    {
+          +        release_object( file );
+          +        goto done;
+          +    }
+          +    shared->fd = (struct fd *)grab_object( mapping->fd );
+          +    shared->file = file;
+          +    shared->readonly_cache = 1;
+          +    shared->source_stat = source;
+          +    list_add_head( &shared_map_list, &shared->entry );
+          +    mapping->shared = shared;
+          +    mapping->image.image_flags |= IMAGE_FLAGS_PeReadOnlyCache;
+          +
+          +done:
+          +    if (rw != -1) close( rw );
+          +    if (ro != -1) close( ro );
+          +    free( buffer );
+          +    set_error( saved_error );
+          +}
+          +#endif
+          +
+          +/* allocate and fill the temp file for a shared PE image mapping */
+           static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd,
+                                            IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+           {
+          @@ -603,7 +734,13 @@
+                       total_size += map_size;
+                   }
+               }
+          -    if (!total_size) return 1;  /* nothing to do */
+          +    if (!total_size)
+          +    {
+          +#ifdef __linux__
+          +        build_readonly_pe_cache( mapping, align_mask, fd, sec, nb_sec );
+          +#endif
+          +        return 1;
+          +    }
+           
+               if ((mapping->shared = get_shared_file( mapping->fd ))) return 1;
+           
+          @@ -643,8 +780,10 @@
+           
+               if (!(shared = alloc_object( &shared_map_ops ))) goto error;
+               shared->fd = (struct fd *)grab_object( mapping->fd );
+          -    shared->file = file;
+          -    list_add_head( &shared_map_list, &shared->entry );
+          +    shared->file = file;
+          +    shared->readonly_cache = 0;
+          +    memset( &shared->source_stat, 0, sizeof(shared->source_stat) );
+          +    list_add_head( &shared_map_list, &shared->entry );
+               mapping->shared = shared;
+               free( buffer );
+               return 1;
+          @@ -1582,7 +1721,7 @@
+           
+               if (mapping->shared)
+                   reply->shared_file = alloc_handle( current->process, mapping->shared->file,
+          -                                           GENERIC_READ|GENERIC_WRITE, 0 );
+          +                                           mapping->shared->readonly_cache ? GENERIC_READ : GENERIC_READ|GENERIC_WRITE, 0 );
+               release_object( mapping );
+           }
+           
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -3172,8 +3172,22 @@
+                   /* Note: if the section is not aligned properly map_file_into_view will magically
+                    *       fall back to read(), so we don't need to check anything here.
+                    */
+          -        end = file_start + file_size;
+          -        if (sec[i].PointerToRawData >= st.st_size ||
+          +        end = file_start + file_size;
+          +        if ((image_info->image_flags & IMAGE_FLAGS_PeReadOnlyCache) && shared_fd >= 0 &&
+          +            host_page_mask == page_mask && align_mask == page_mask &&
+          +            (!memcmp( sec[i].Name, ".text\0\0", 8 ) || !memcmp( sec[i].Name, ".rdata\0", 8 )) &&
+          +            (sec[i].Characteristics & IMAGE_SCN_MEM_READ) &&
+          +            !(sec[i].Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) &&
+          +            !(sec[i].VirtualAddress & page_mask) && (file_start & page_mask) && map_size >= 1024 * 1024 &&
+          +            sec[i].PointerToRawData < st.st_size && end >= file_start && end <= st.st_size &&
+          +            mmap( ptr + sec[i].VirtualAddress, map_size, PROT_READ | PROT_WRITE,
+          +                  MAP_FIXED | MAP_PRIVATE, shared_fd, sec[i].VirtualAddress ) != MAP_FAILED)
+          +        {
+          +            TRACE_(module)( "PE_RO_CACHE mapped %.8s at %p size %lx\n", sec[i].Name,
+          +                            ptr + sec[i].VirtualAddress, map_size );
+          +            continue;  /* aligned backing is already zero-padded */
+          +        }
+          +        if (sec[i].PointerToRawData >= st.st_size ||
+                       end > ((st.st_size + sector_align) & ~sector_align) ||
+                       end < file_start ||
+                       map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+          @@ -3417,7 +3431,9 @@
+                   return status;
+           
+               if (pe_mapping->shared_file &&
+          -        ((status = server_get_unix_fd( pe_mapping->shared_file, FILE_READ_DATA|FILE_WRITE_DATA,
+          +        ((status = server_get_unix_fd( pe_mapping->shared_file,
+          +                                       (pe_mapping->image.image_flags & IMAGE_FLAGS_PeReadOnlyCache) ?
+          +                                       FILE_READ_DATA : FILE_READ_DATA|FILE_WRITE_DATA,
+                                                  &shared_fd, &shared_needs_close, NULL, NULL ))))
+               {
+                   if (needs_close) close( unix_fd );
+          --- a/server/protocol.def
+          +++ b/server/protocol.def
+          @@ -888,7 +888,8 @@
+           #define IMAGE_FLAGS_ImageDynamicallyRelocated 0x04
+           #define IMAGE_FLAGS_ImageMappedFlat           0x08
+           #define IMAGE_FLAGS_BaseBelow4gb              0x10
+          -#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_PeReadOnlyCache           0x40
+           
+           struct rawinput_device
+           {
+          --- a/include/wine/server_protocol.h
+          +++ b/include/wine/server_protocol.h
+          @@ -872,7 +872,8 @@
+           #define IMAGE_FLAGS_ImageDynamicallyRelocated 0x04
+           #define IMAGE_FLAGS_ImageMappedFlat           0x08
+           #define IMAGE_FLAGS_BaseBelow4gb              0x10
+          -#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_PeReadOnlyCache           0x40
+           
+           struct rawinput_device
+           {
+          PATCH_EOF
+          cat > termux-packages/x11-packages/hangover-wine/9001-signal-fault-diagnostics.patch <<'DIAG_PATCH_EOF'
+          --- a/dlls/ntdll/unix/signal_arm64.c
+          +++ b/dlls/ntdll/unix/signal_arm64.c
+          @@ -1147,9 +1147,16 @@
+               rec.NumberParameters = 2;
+           
+               if (!virtual_handle_fault( data, &rec, (void *)SP_sig(sigcontext) )) return;
+          -    if (handle_syscall_fault( data, sigcontext, &rec )) return;
+          -
+          -    save_context( &context, sigcontext );
+          +    if (handle_syscall_fault( data, sigcontext, &rec )) return;
+          +
+          +    /* Diagnostic only: this branch is reached for an unhandled fault on the signal stack. */
+          +    if (is_inside_signal_stack( data, (void *)SP_sig(sigcontext) ))
+          +        ERR( "INC_SIGNAL_DIAG pid=%d signal=%d si_code=%d esr=%016lx pc=%p lr=%p sp=%p fault=%p access=%lu\n",
+          +             (int)getpid(), signal, siginfo->si_code, (unsigned long)esr,
+          +             (void *)PC_sig(sigcontext), (void *)LR_sig(sigcontext), (void *)SP_sig(sigcontext),
+          +             siginfo->si_addr, (unsigned long)rec.ExceptionInformation[0] );
+          +
+          +    save_context( &context, sigcontext );
+               setup_raise_exception( data, sigcontext, &rec, &context );
+           }
+           
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -4676,7 +4676,13 @@
+               {
+                   if (is_inside_signal_stack( data, stack ))
+                   {
+          -            ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+          +            ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+          +            ERR( "INC_NESTED_DIAG pid=%d code=%08x flags=%08x nparams=%u pc=%p sp=%p info0=%lx info1=%lx info2=%lx\n",
+          +                 (int)getpid(), (unsigned int)rec->ExceptionCode, (unsigned int)rec->ExceptionFlags,
+          +                 (unsigned int)rec->NumberParameters, rec->ExceptionAddress, stack,
+          +                 rec->NumberParameters > 0 ? (unsigned long)rec->ExceptionInformation[0] : 0UL,
+          +                 rec->NumberParameters > 1 ? (unsigned long)rec->ExceptionInformation[1] : 0UL,
+          +                 rec->NumberParameters > 2 ? (unsigned long)rec->ExceptionInformation[2] : 0UL );
+                       abort_thread(1);
+                   }
+                   WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
+          DIAG_PATCH_EOF
+          cat > termux-packages/x11-packages/hangover-wine/9002-ec-range-guard.patch <<'EC_PATCH_EOF'
+          --- a/dlls/ntdll/unix/signal_arm64.c
+          +++ b/dlls/ntdll/unix/signal_arm64.c
+          @@ -426,7 +426,7 @@
+                   frame->cpsr  = context->Cpsr;
+                   if (is_arm64ec())
+                   {
+          -            if (!is_ec_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
+          +            if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
+                       else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
+                   }
+               }
+          @@ -1403,7 +1403,7 @@
+                   save_context( &context, sigcontext );
+                   context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+                   wait_suspend( &context );
+          -        if (is_arm64ec() && !is_ec_code( context.Pc ))
+          +        if (is_emulated_code( context.Pc ))
+                   {
+                       CONTEXT *user_context = (CONTEXT *)((context.Sp - sizeof(CONTEXT)) & ~15);
+           
+          @@ -1433,7 +1433,7 @@
+               if (!is_inside_syscall( data, SP_sig(sigcontext) )) return;
+               if (!frame) return;
+           
+          -    if (is_arm64ec() && !is_ec_code( frame->pc ))
+          +    if (is_emulated_code( frame->pc ))
+               {
+                   CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+           
+          --- a/dlls/ntdll/unix/unix_private.h
+          +++ b/dlls/ntdll/unix/unix_private.h
+          @@ -478,7 +478,9 @@
+                       (char *)sp <= (char *)get_syscall_frame( data ));
+           }
+           
+          -static inline BOOL is_ec_code( ULONG_PTR ptr )
+          +extern BOOL is_emulated_code( ULONG_PTR ptr );
+          +
+          +static inline BOOL is_ec_code( ULONG_PTR ptr )
+           {
+               const UINT64 *map = (const UINT64 *)peb->EcCodeBitMap;
+               ULONG_PTR page = ptr / page_size;
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -2798,7 +2798,24 @@
+           #ifdef __aarch64__
+           
+           /***********************************************************************
+          - *           alloc_arm64ec_map
+          + *           is_emulated_code
+          + */
+          +BOOL is_emulated_code( ULONG_PTR ptr )
+          +{
+          +    if (!is_arm64ec()) return FALSE;
+          +    if (ptr >= (ULONG_PTR)user_space_limit)
+          +    {
+          +        /* Native Unix addresses are outside the Windows EC bitmap. */
+          +        WARN( "INC_EC_RANGE_GUARD pid=%d pc=%p limit=%p map=%p\n",
+          +              (int)getpid(), (void *)ptr, user_space_limit, peb->EcCodeBitMap );
+          +        return FALSE;
+          +    }
+          +    return !is_ec_code( ptr );
+          +}
+          +
+          +
+          +/***********************************************************************
+          + *           alloc_arm64ec_map
+            */
+           static void alloc_arm64ec_map(void)
+           {
+          EC_PATCH_EOF
+          cp termux-packages/x11-packages/hangover-wine/9002-ec-range-guard.patch evidence/
+          sha256sum evidence/9002-ec-range-guard.patch | tee evidence/ec-range-patch.sha256
+          cp termux-packages/x11-packages/hangover-wine/9001-signal-fault-diagnostics.patch evidence/
+          sha256sum evidence/9001-signal-fault-diagnostics.patch | tee evidence/signal-patch.sha256
+          cp termux-packages/x11-packages/hangover-wine/9000-pe-ro-cache.patch evidence/
+          sha256sum evidence/9000-pe-ro-cache.patch | tee evidence/patch.sha256
+          git -C termux-packages diff -- x11-packages/hangover-wine | tee evidence/recipe.diff
+          bash -n termux-packages/x11-packages/hangover-wine/build.sh
+          df -h .
+      - name: Make room in disposable hosted runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h .
+          if [ "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -lt 26 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+      - name: Build with official Termux container
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd termux-packages
+          docker pull "$TERMUX_BUILDER_IMAGE_NAME" 2>&1 | tee ../evidence/image.log || exit 1
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -i -j4 --library bionic hangover-wine 2>&1 | tee ../evidence/build.log
+      - name: Verify produced packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./verify-debs.sh termux-packages/output | tee evidence/verify.log
+          # Ensure the experimental source reached both compiled Wine components.
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          for p in termux-packages/output/*.deb; do dpkg-deb -x "$p" "$work"; done
+          runtime="$work/data/data/com.termux/files/usr/opt/hangover-wine"
+          grep -a -F -q 'HANGOVER_PE_RO_CACHE' "$runtime/bin/wineserver"
+          grep -a -F -q 'PE_RO_CACHE mapped' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_SIGNAL_DIAG' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_NESTED_DIAG' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_EC_RANGE_GUARD' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          echo 'Experimental server/client binary markers verified' | tee -a evidence/verify.log
+          mkdir -p verified-debs
+          cp termux-packages/output/*.deb verified-debs/
+          (cd verified-debs && sha256sum ./*.deb > SHA256SUMS)
+      - name: Preserve build logs even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-ec-range-guard-build-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Preserve statically verified packages
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-ec-range-guard-debs-EXPERIMENTAL
+          path: verified-debs/
+          retention-days: 7
+          if-no-files-found: error
+  original:
+    needs: package
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-ec-range-guard-debs-EXPERIMENTAL
+          path: incoming
+      - name: Fetch and verify official Windows installer
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          cp incoming/SHA256SUMS evidence/
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 240 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o incoming/installer.exe -w '%{url_effective}\n' https://incogniton.com/incognitondownloadwin5 | sed 's/?.*//' > evidence/installer-source.txt
+          sha256sum incoming/installer.exe | tee evidence/installer-sha256.txt
+          file incoming/installer.exe | tee evidence/installer-type.txt
+          grep -q 'PE32' evidence/installer-type.txt
+          echo "b667ceb3764fa59503a789171ecb96c08a01f998052ac1831e0a8d6bbbd6ecef  incoming/installer.exe" | sha256sum -c | tee evidence/current-installer-match.txt
+          sudo apt-get update
+          sudo apt-get install -y innoextract osslsigncode python3-pefile
+          # Sectigo EV code-signing cross-certificate, from its official KB:
+          # https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots
+          # Never trust a certificate taken from the installer as a new root.
+          mkdir -p incoming/cert-check
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://support.sectigo.com/sfc/servlet.shepherd/version/download/068Ui000013AcrP' || curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://comodoca.my.salesforce.com/sfc/p/1N000002Ljih/a/Ui00000Po2l1/9zoKIeuZHGyaFbkcW73uyrS16mq_NMnmUXXMx6Yxjlw'
+          file incoming/cert-check/sectigo-download | tee evidence/sectigo-download-type.txt
+          sha256sum incoming/cert-check/sectigo-download > evidence/sectigo-download-sha256.txt
+          python3 - <<'PY'
+          import io, pathlib, re, subprocess, zipfile
+          base = pathlib.Path('incoming/cert-check')
+          raw = (base/'sectigo-download').read_bytes()
+          candidates = [raw]
+          if zipfile.is_zipfile(io.BytesIO(raw)):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for member in z.infolist():
+                      if not member.is_dir() and 0 < member.file_size <= 1024*1024:
+                          candidates.append(z.read(member))
+          selected = set()
+          for candidate in candidates:
+              blocks = re.findall(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', candidate, re.S)
+              for block in blocks or [candidate]:
+                  for fmt in ('PEM', 'DER'):
+                      p = subprocess.run(['openssl','x509','-inform',fmt,'-outform','PEM'],input=block,capture_output=True)
+                      if p.returncode:
+                          continue
+                      pem = p.stdout
+                      s = subprocess.check_output(['openssl','x509','-noout','-subject','-issuer','-nameopt','RFC2253'],input=pem,text=False).decode()
+                      if ('subject=CN=Sectigo Public Code Signing Root R46,' in s
+                          and 'issuer=CN=USERTrust RSA Certification Authority,' in s):
+                          selected.add(pem)
+                      break
+          if len(selected) != 1:
+              raise SystemExit(f'Expected exactly one distinct R46/USERTrust cross-certificate, found {len(selected)}')
+          (base/'r46-cross.pem').write_bytes(selected.pop())
+          PY
+          openssl x509 -in incoming/cert-check/r46-cross.pem -noout -subject -issuer -serial -dates -fingerprint -sha256 | tee evidence/sectigo-cross-certificate.txt
+          # Require cryptographic chaining to the pre-existing system trust store.
+          # No -partial_chain, no self-signed root addition, no system trust changes.
+          openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem | tee evidence/sectigo-cross-verify.txt
+          cat /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem > incoming/cert-check/temporary-ca.pem
+          osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in incoming/installer.exe > evidence/authenticode.txt 2>&1 || { cat evidence/authenticode.txt; exit 1; }
+          grep -q 'Signature verification: ok' evidence/authenticode.txt
+          grep -q 'WorkingGreen B.V.' evidence/authenticode.txt
+          cat evidence/authenticode.txt
+          # Innoextract 1.9 cannot parse Inno Setup 6.3.0 (run 52109002031).
+          # Listing is diagnostic, not an authenticity gate; signature/hash above are mandatory.
+          if innoextract --list incoming/installer.exe > evidence/installer-list.txt 2>&1; then
+            echo INNOEXTRACT_LIST_OK | tee evidence/installer-list-status.txt
+          else
+            rc=$?
+            cat evidence/installer-list.txt
+            printf 'INNOEXTRACT_LIST_UNSUPPORTED_EXIT=%s\n' "$rc" | tee evidence/installer-list-status.txt
+            grep -q 'detected setup version: 6.3.0' evidence/installer-list.txt
+            grep -q 'Stream error while parsing setup headers' evidence/installer-list.txt
+          fi
+          url='https://www.incogniton.com/157IncognitonWindows64Browser'
+          printf '%s\n' "$url" > evidence/core-source.txt
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 1 --max-time 300 --max-filesize 450000000 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o browser.zip "$url"
+          echo 'e68e8a5430cedad918fd0537bd817cd420dab8c079c2e0b60e78189e71704a4a  browser.zip' | sha256sum -c | tee evidence/core-hash-check.txt
+          sha256sum browser.zip > evidence/core-archive-sha256.txt
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+          root=pathlib.Path('extracted')
+          root.mkdir()
+          with zipfile.ZipFile('browser.zip') as z:
+              if len(z.infolist())>50000 or sum(i.file_size for i in z.infolist())>2500000000:
+                  raise SystemExit('archive too large')
+              for i in z.infolist():
+                  name=pathlib.PurePosixPath(i.filename.replace('\\','/'))
+                  if name.is_absolute() or '..' in name.parts or ':' in str(name):
+                      raise SystemExit('invalid archive path')
+                  target=root.joinpath(*name.parts)
+                  if i.is_dir():
+                      target.mkdir(parents=True,exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True,exist_ok=True)
+                      with z.open(i) as s,target.open('wb') as d:
+                          shutil.copyfileobj(s,d)
+          for name in ('chrome.exe','chrome.dll'):
+              matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()==name]
+              if len(matches)!=1:
+                  raise SystemExit(f'Expected one {name}, got {len(matches)}')
+              rel=matches[0].relative_to(root).as_posix()
+              pathlib.Path('evidence',name+'-relative-path.txt').write_text(rel+'\n')
+          # Preserve the whole distribution including the versioned DLL subtree.
+          shutil.copytree(root,'incoming/core157')
+          PY
+          exe="incoming/core157/$(cat evidence/chrome.exe-relative-path.txt)"
+          dll="incoming/core157/$(cat evidence/chrome.dll-relative-path.txt)"
+          printf '%s  %s\n' '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5' "$exe" | sha256sum -c
+          printf '%s  %s\n' '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19' "$dll" | sha256sum -c
+          for bin in chrome.exe chrome.dll; do
+            target="incoming/core157/$(cat "evidence/$bin-relative-path.txt")"
+            osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in "$target" > "evidence/$bin-authenticode.txt" 2>&1 || { cat "evidence/$bin-authenticode.txt"; exit 1; }
+            grep -q 'Signature verification: ok' "evidence/$bin-authenticode.txt"
+            grep -q 'WorkingGreen B.V.' "evidence/$bin-authenticode.txt"
+            echo "SIGNATURE_OK=$bin" | tee -a evidence/core-signatures.txt
+          done
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          update_indexes() {
+            for attempt in 1 2 3; do
+              if apt-get -o Acquire::Retries=2 update; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+          update_indexes
+          apt-get install -y x11-repo
+          update_indexes
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y xorg-xwininfo imagemagick xdotool python
+          command -v xdotool
+          command -v import
+          hangover-wine --version
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Verify offline application and separately launched official core in the same Wine prefix
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > incoming/cycles.py <<'PY_CYCLES'
+          import base64, gzip, json, os, pathlib, re, socket, struct, subprocess, time, urllib.parse, urllib.request, hashlib
+          out = pathlib.Path('/out')
+          prefix = pathlib.Path(os.environ['WINEPREFIX'])
+          chrome = pathlib.Path(os.environ['HOME']) / 'core157' / (out/'chrome.exe-relative-path.txt').read_text().strip()
+          assert chrome.is_file()
+          browser_args = ['hangover-wine',str(chrome),'--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--disable-sync','--enable-logging=stderr','--disable-gpu','--disable-features=EagerlyResolveCoreDllsImports']
+          def get(port, endpoint):
+              with urllib.request.urlopen(f'http://127.0.0.1:{port}/json/{endpoint}',timeout=15) as response:
+                  return json.load(response)
+          def processes():
+              result=[]
+              for p in pathlib.Path('/proc').iterdir():
+                  if not p.name.isdigit(): continue
+                  try:
+                      cmd = (p/'cmdline').read_bytes().replace(b'\x00',b' ').decode(errors='replace')
+                      status=(p/'status').read_text()
+                      if cmd and pathlib.Path(cmd.split()[0]).name=='strace': continue
+                      if 'chrome.exe' not in cmd.lower() or 'core157-' not in cmd.lower(): continue
+                      if re.search(r'^State:\s+Z',status,re.M): continue
+                      rss=re.search(r'^VmRSS:\s+(\d+)',status,re.M)
+                      pss=None
+                      try:
+                          match=re.search(r'^Pss:\s+(\d+)',(p/'smaps_rollup').read_text(),re.M)
+                          if match: pss=int(match[1])
+                      except OSError: pass
+                      result.append({'pid':int(p.name),'rss_kib':int(rss[1]) if rss else None,'pss_kib':pss,'cmd':cmd})
+                  except (OSError,ValueError): pass
+              return result
+          def capture_maps(cycle_name, stamp):
+              # Full maps (not only resident pages); bounded samples allow PC-to-VMA correlation.
+              frames=[]
+              for p in pathlib.Path('/proc').iterdir():
+                  if not p.name.isdigit(): continue
+                  try:
+                      raw=(p/'cmdline').read_bytes().split(b'\x00')
+                      cmd=b' '.join(raw).decode(errors='replace')
+                      if not raw or pathlib.Path(os.fsdecode(raw[0])).name=='strace': continue
+                      if 'chrome.exe' not in cmd.lower() or 'core157-' not in cmd.lower(): continue
+                      maps=(p/'maps').read_text()
+                      tids=[]
+                      for task in (p/'task').iterdir():
+                          try: tids.append({'tid':int(task.name),'comm':(task/'comm').read_text().strip()})
+                          except OSError: pass
+                      frames.append({'pid':int(p.name),'cmd':cmd,'maps':maps,'threads':tids})
+                  except (OSError,ValueError): pass
+              if frames:
+                  with gzip.open(out/(cycle_name+'-maps-'+str(stamp)+'.json.gz'),'wt') as f:
+                      json.dump(frames,f)
+          def save(name, value):
+              (out/name).write_text(json.dumps(value,indent=2)+'\n')
+          def close_browser(port):
+              u=urllib.parse.urlsplit(get(port,'version')['webSocketDebuggerUrl'])
+              assert u.scheme=='ws' and u.hostname in ('127.0.0.1','localhost') and u.port==port
+              key=base64.b64encode(os.urandom(16)).decode()
+              expected=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+              with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+                  s.sendall((f'GET {u.path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+                  head=b''
+                  while b'\r\n\r\n' not in head:
+                      part=s.recv(4096)
+                      if not part: raise RuntimeError('WebSocket handshake EOF')
+                      head+=part
+                      if len(head)>16384: raise RuntimeError('WebSocket handshake too large')
+                  headers=head.split(b'\r\n\r\n',1)[0].decode('ascii').split('\r\n')
+                  assert ' 101 ' in headers[0] and any(x.lower().startswith('sec-websocket-accept:') and x.split(':',1)[1].strip()==expected for x in headers)
+                  payload=b'{"id":1,"method":"Browser.close"}'
+                  mask=os.urandom(4)
+                  s.sendall(bytes([0x81,0x80|len(payload)])+mask+bytes(b^mask[i%4] for i,b in enumerate(payload)))
+                  # Retain socket briefly so the close request can be processed.
+                  try:
+                      s.settimeout(3)
+                      return s.recv(4096).hex()
+                  except (OSError,TimeoutError): return ''
+          def memory_details(snapshot):
+              details=[]
+              for p in snapshot:
+                  pid=p['pid']
+                  base=pathlib.Path('/proc')/str(pid)
+                  result={'pid':pid}
+                  try:
+                      env=(base/'environ').read_bytes().split(b'\x00')
+                      result['fex_env']=[x.decode(errors='replace') for x in env if x.startswith((b'FEX_DISABLEL2CACHE=',b'FEX_DYNAMICL1CACHE='))]
+                  except OSError as e: result['env_error']=str(e)
+                  try:
+                      groups=[]
+                      current=None
+                      for line in (base/'smaps').read_text().splitlines():
+                          if re.match(r'^[0-9a-f]+-[0-9a-f]+ ',line):
+                              if current: groups.append(current)
+                              current={'mapping':line,'Pss':0,'AnonHugePages':0,'Private_Dirty':0,'Size':0}
+                          elif current:
+                              m=re.match(r'^(Pss|AnonHugePages|Private_Dirty|Size):\s+(\d+)',line)
+                              if m: current[m[1]]=int(m[2])
+                      if current: groups.append(current)
+                      result['pss_kib']=sum(g['Pss'] for g in groups)
+                      result['anon_huge_kib']=sum(g['AnonHugePages'] for g in groups)
+                      result['private_dirty_kib']=sum(g['Private_Dirty'] for g in groups)
+                      result['top_mappings']=sorted(groups,key=lambda g:g['Pss'],reverse=True)[:50]
+                      result['resident_mappings']=[g for g in groups if g['Pss']>=1024]
+                  except OSError as e: result['smaps_error']=str(e)
+                  details.append(result)
+              return details
+          def mem_state():
+              r={}
+              for f in ('/proc/meminfo','/sys/kernel/mm/transparent_hugepage/enabled','/sys/kernel/mm/transparent_hugepage/defrag','/sys/fs/cgroup/memory.current','/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory.events'):
+                  try: r[f]=pathlib.Path(f).read_text()
+                  except OSError as e: r[f]=str(e)
+              return r
+
+          def pe_layout(path):
+              import mmap
+              pagesize=os.sysconf('SC_PAGE_SIZE')
+              with path.open('rb') as f:
+                  assert f.read(2)==b'MZ'
+                  f.seek(0x3c); peoff=struct.unpack('<I',f.read(4))[0]
+                  f.seek(peoff); assert f.read(4)==b'PE\x00\x00'
+                  machine, count, _, _, _, optsize, _=struct.unpack('<HHIIIHH',f.read(20))
+                  opt=f.read(optsize)
+                  assert struct.unpack_from('<H',opt)[0]==0x20b
+                  base=struct.unpack_from('<Q',opt,24)[0]
+                  sec_align,file_align=struct.unpack_from('<II',opt,32)
+                  size_image=struct.unpack_from('<I',opt,56)[0]
+                  sections=[]
+                  for _ in range(count):
+                      name,vs,rva,rs,raw,_,_,_,_,flags=struct.unpack('<8sIIIIIIHHI',f.read(40))
+                      row={'name':name.rstrip(b'\0').decode(errors='replace'),'virtual_size':vs,'rva':rva,'raw_size':rs,'raw_offset':raw,'characteristics':hex(flags),'raw_offset_page_aligned':raw%pagesize==0,'rva_page_aligned':rva%pagesize==0}
+                      if rs and raw:
+                          try:
+                              with mmap.mmap(f.fileno(),min(rs,pagesize),access=mmap.ACCESS_READ,offset=raw) as m:
+                                  row['mmap_read_only']='OK'
+                                  _=m[0]
+                          except (OSError,ValueError) as e:
+                              row['mmap_read_only']=repr(e)
+                      sections.append(row)
+              return {'filename':path.name,'file_size':path.stat().st_size,'page_size':pagesize,'machine':hex(machine),'image_base':hex(base),'image_size':size_image,'section_alignment':sec_align,'file_alignment':file_align,'sections':sections}
+          dll=pathlib.Path(os.environ['HOME'])/'core157'/(out/'chrome.dll-relative-path.txt').read_text().strip()
+          save('chrome.dll-pe-layout.json',pe_layout(dll))
+          save('chrome.exe-pe-layout.json',pe_layout(chrome))
+          print('PE_LAYOUT_SAVED',flush=True)
+
+          def dumps():
+              return sorted(str(p.relative_to(profile)) for p in profile.rglob('*.dmp'))
+          def cache_groups(details):
+              # Identify the same deleted backing inode across processes. Only consider
+              # sizable private mappings whose file offsets lie in the two PE RVA ranges.
+              ranges=[(s['rva'],s['rva']+((s['virtual_size']+4095)//4096)*4096) for s in pe_layout(dll)['sections'] if s['name'] in ('.text','.rdata')]
+              by_inode={}
+              for d in details:
+                  for g in d.get('resident_mappings',[]):
+                      parts=g['mapping'].split(None,5)
+                      if len(parts)<6 or parts[4]=='0' or not parts[1].endswith('p') or '(deleted)' not in parts[5]: continue
+                      off=int(parts[2],16)
+                      if g['Size']<1024 or not any(a<=off<b for a,b in ranges): continue
+                      k=parts[3]+':'+parts[4]
+                      v=by_inode.setdefault(k,{'path':parts[5],'pids':set(),'pss_kib':0,'size_kib':0,'mappings':[]})
+                      v['pids'].add(d['pid']); v['pss_kib']+=g['Pss']; v['size_kib']+=g['Size']
+                      v['mappings'].append({'pid':d['pid'],'mapping':g['mapping'],'pss_kib':g['Pss'],'size_kib':g['Size']})
+              return [{**v,'inode':k,'pids':sorted(v['pids'])} for k,v in by_inode.items()]
+          def require_app():
+              # The original application stays at Sign In; never enter credentials or submit.
+              pid=int(os.environ['APP_LAUNCHER_PID'])
+              os.kill(pid,0)
+              p=subprocess.run(['xdotool','search','--onlyvisible','--name','Incogniton.*(Log[ -]?in|Sign[ -]?in)'],capture_output=True,text=True,timeout=10)
+              assert p.returncode==0 and p.stdout.strip(),'Incogniton login window no longer visible'
+              return p.stdout.splitlines()
+          def combined_pss():
+              rows=[]
+              for p in pathlib.Path('/proc').iterdir():
+                  if not p.name.isdigit(): continue
+                  try:
+                      if p.stat().st_uid!=os.getuid(): continue
+                      cmd=(p/'cmdline').read_bytes().replace(b'\x00',b' ').decode(errors='replace')
+                      m=re.search(r'^Pss:\s+(\d+)',(p/'smaps_rollup').read_text(),re.M)
+                      if not m: continue
+                      category='browser' if 'core157-' in cmd and 'chrome.exe' in cmd.lower() else ('application' if ('incogniton.exe' in cmd.lower() or 'java.exe' in cmd.lower() or 'javaw.exe' in cmd.lower()) else 'other')
+                      rows.append({'pid':int(p.name),'category':category,'pss_kib':int(m[1]),'cmd':cmd})
+                  except (OSError,ValueError): pass
+              return {'processes':rows,'total_pss_kib':sum(r['pss_kib'] for r in rows),'application_pss_kib':sum(r['pss_kib'] for r in rows if r['category']=='application'),'browser_pss_kib':sum(r['pss_kib'] for r in rows if r['category']=='browser')}
+          require_app()
+          save('application-only-memory.json',combined_pss())
+          rows=[]
+          for method in ('cache-limit',):
+              env=os.environ.copy()
+              env['WINEDEBUG']='+timestamp,+seh,+module,warn+virtual'
+              for key in ('FEX_DISABLEL2CACHE','FEX_DYNAMICL1CACHE'):
+                  env.pop(key,None)
+              # Both arms use stock FEX. Only the renderer limit changes.
+              extra=['--renderer-process-limit=2']
+              save(method+'-settings.json',{'FEX_DISABLEL2CACHE':env.get('FEX_DISABLEL2CACHE'),'FEX_DYNAMICL1CACHE':env.get('FEX_DYNAMICL1CACHE'),'extra_args':extra,'HANGOVER_PE_RO_CACHE':env.get('HANGOVER_PE_RO_CACHE'),'case':env.get('CASE_MODE')})
+              for cycle in range(1,4):
+                  # Two independent synthetic profiles, each opened three times.
+                  profile_name='core157-'+method+('-A' if cycle<=3 else '-B')
+                  profile=prefix/'drive_c'/profile_name
+                  profile.mkdir(exist_ok=True)
+                  portfile=profile/'DevToolsActivePort' 
+                  name=f'{method}-cycle-{cycle}'
+                  row={'method':method,'cycle':cycle,'profile':profile_name,'fresh_profile':cycle in (1,4),'result':'FAIL','phase':'launch'}
+                  proc=None
+                  port=None
+                  targets=[]
+                  last_poll_error=None
+                  before=dumps()
+                  try:
+                      require_app()
+                      assert not processes(), 'previous browser still running'
+                      portfile.unlink(missing_ok=True)
+                      title=f'HangoverCanvas42{method}Cycle{cycle}'
+                      html='<title>Pending</title><canvas id="c" width="8" height="8"></canvas><script>const g=document.getElementById("c").getContext("2d");g.fillStyle="#ff0000";g.fillRect(0,0,8,8);const p=g.getImageData(1,1,1,1).data;document.title=(p[0]===255&&p[1]===0&&p[2]===0&&p[3]===255&&6*7===42)?"'+title+'":"FAIL";</script>'
+                      page='data:text/html,'+urllib.parse.quote(html,safe='')
+                      started=time.monotonic()
+                      with (out/(name+'.log')).open('wb') as log:
+                          command=browser_args+extra+['--user-data-dir=C:\\'+profile_name,page]
+                          proc=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env)
+                          next_sample=0
+                          sample_count=0
+                          port=None
+                          deadline=time.monotonic()+180
+                          while time.monotonic()<deadline:
+                              if proc.poll() is not None: raise RuntimeError(f'launcher exited {proc.returncode}')
+                              if sample_count<20 and time.monotonic()>=next_sample:
+                                  capture_maps(name,sample_count)
+                                  sample_count+=1
+                                  next_sample=time.monotonic()+3
+                              try:
+                                  port=int(portfile.read_text().splitlines()[0])
+                                  targets=get(port,'list')
+                                  if any(t.get('title')==title and t.get('type')=='page' for t in targets): break
+                              except (OSError,ValueError,IndexError) as e: last_poll_error=repr(e)
+                              time.sleep(1)
+                          else: raise RuntimeError('canvas/DevTools timeout')
+                          row['launch_seconds']=round(time.monotonic()-started,2)
+                          row['phase']='hold'
+                          save(name+'-targets.json',targets)
+                          save(name+'-version.json',get(port,'version'))
+                          time.sleep(15)
+                          targets=get(port,'list')
+                          assert any(t.get('title')==title for t in targets),'page lost during hold'
+                          snapshot=processes()
+                          assert snapshot, 'no Chrome processes found'
+                          save(name+'-processes-running.json',snapshot)
+                          details=memory_details(snapshot)
+                          save(name+'-memory-detail.json',details)
+                          backing=cache_groups(details)
+                          save(name+'-backing-inodes.json',backing)
+                          row['shared_backing_candidates']=[{k:v for k,v in b.items() if k!='mappings'} for b in backing if len(b['pids'])>=2]
+                          save(name+'-memory-state.json',mem_state())
+                          row['processes_running']=len(snapshot)
+                          row['renderer_count']=sum('--type=renderer' in p['cmd'] for p in snapshot)
+                          row['rss_sum_kib']=sum(p['rss_kib'] or 0 for p in snapshot)
+                          row['pss_covered_processes']=sum(p['pss_kib'] is not None for p in snapshot)
+                          row['pss_sum_kib']=sum(p['pss_kib'] or 0 for p in snapshot) if row['pss_covered_processes']==len(snapshot) else None
+                          row['app_windows_during_browser']=require_app()
+                          combined=combined_pss()
+                          save(name+'-combined-memory.json',combined)
+                          row['combined_uid_pss_kib']=combined['total_pss_kib']
+                          row['application_pss_kib']=combined['application_pss_kib']
+                          row['phase']='close' 
+                          row['close_reply_hex']=close_browser(port)
+                          close_start=time.monotonic()
+                          row['launcher_exit']=proc.wait(timeout=45)
+                          deadline=time.monotonic()+45
+                          while time.monotonic()<deadline:
+                              if not processes(): break
+                              time.sleep(1)
+                          row['close_seconds']=round(time.monotonic()-close_start,2)
+                          after=processes()
+                          save(name+'-processes-after.json',after)
+                          row['remaining_processes']=len(after)
+                          row['new_dumps']=sorted(set(dumps())-set(before))
+                          assert row['launcher_exit']==0,'nonzero launcher exit'
+                          assert not after, 'browser processes remained'
+                          assert not row['new_dumps'],'new crash dumps'
+                          try: get(port,'version')
+                          except OSError: pass
+                          else: raise RuntimeError('DevTools remains reachable')
+                          row['app_windows_after_browser_close']=require_app()
+                          row['result']='PASS'
+                          row['phase']='complete'
+                  except Exception as e:
+                      row['error']=repr(e)
+                      row['last_poll_error']=last_poll_error
+                      capture_maps(name,'failure')
+                      row['devtools_port_seen']=port is not None
+                      save(name+'-last-targets.json',targets)
+                      if port:
+                          try: save(name+'-failure-version.json',get(port,'version'))
+                          except Exception as diagnostic_error: row['failure_version_error']=repr(diagnostic_error)
+                      snapshot=processes()
+                      save(name+'-failure-processes.json',snapshot)
+                      save(name+'-failure-memory-state.json',mem_state())
+                      if snapshot:
+                          save(name+'-failure-memory-detail.json',memory_details(snapshot))
+                      row['new_dumps_before_cleanup']=sorted(set(dumps())-set(before))
+                      if proc and proc.poll() is None: proc.terminate()
+                      row['forced_cleanup_after_failure']=True
+                      # Shell collects app state and then tears down the disposable container.
+                  finally:
+                      rows.append(row)
+                      save('cycles.json',rows)
+                      print(json.dumps(row),flush=True)
+                  if row['result']!='PASS': break
+          # Original app is deliberately kept alive until the shell records its final state.
+          summary={method:[r['result'] for r in rows if r['method']==method] for method in ('cache-limit',)}
+          save('summary.json',summary)
+          with (out/'chrome-dll-module-mapping.txt').open('w') as dst:
+              for log in out.glob('*cycle-*.log'):
+                  with log.open(errors='replace') as src:
+                      for line in src:
+                          if ('chrome.dll' in line.lower() and ('mapping' in line.lower() or 'loaded' in line.lower() or 'map' in line.lower())) or 'FATAL:' in line or 'PE_RO_CACHE mapped' in line or 'nested exception on signal stack' in line or 'DevTools listening' in line:
+                              dst.write(line)
+
+          print(json.dumps(summary),flush=True)
+          marker_counts={}
+          for log in out.glob('*cycle-*.log'):
+              data=log.read_text(errors='replace')
+              marker_counts[log.name]={sec:len(re.findall(r'PE_RO_CACHE mapped '+re.escape(sec),data)) for sec in ('.text','.rdata')}
+          save('cache-markers.json',marker_counts)
+          signatures={}
+          for log in out.glob('*cycle-*.log'):
+              data=log.read_text(errors='replace')
+              signatures[log.name]={'nested_signal_stack':data.count('nested exception on signal stack'),'browser_thread_fatal':data.count('Must be called on Chrome_IOThread'),'devtools_listening':data.count('DevTools listening on')}
+          save('fault-signatures.json',signatures)
+          diagnostic_records=[]
+          for log in out.glob('*cycle-*.log'):
+              for line in log.read_text(errors='replace').splitlines():
+                  if 'INC_SIGNAL_DIAG' in line or 'INC_NESTED_DIAG' in line or 'INC_EC_RANGE_GUARD' in line:
+                      diagnostic_records.append({'log':log.name,'line':line})
+          save('signal-diagnostic-records.json',diagnostic_records)
+          guard_hits=[r for r in diagnostic_records if 'INC_EC_RANGE_GUARD' in r['line']]
+          save('ec-range-guard-hits.json',{'count':len(guard_hits),'records':guard_hits})
+          for record in diagnostic_records: print(json.dumps(record),flush=True)
+          # Compress raw per-thread traces while keeping the original lines recoverable.
+          for f in out.glob('*-signals.*'):
+              if f.suffix=='.gz': continue
+              with f.open('rb') as src, gzip.open(str(f)+'.gz','wb',compresslevel=5) as dst:
+                  import shutil
+                  shutil.copyfileobj(src,dst)
+              f.unlink()
+          active=os.environ['HANGOVER_PE_RO_CACHE']=='1'
+          observed=any(all(v>0 for v in c.values()) for c in marker_counts.values())
+          shared=any(r.get('shared_backing_candidates') for r in rows)
+          save('validation.json',{'case':os.environ['CASE_MODE'],'cache_requested':active,'both_markers_observed':observed,'any_shared_inode_observed':shared,'complete_cycles':len(rows),'close_passes':sum(r['result']=='PASS' for r in rows)})
+          assert (observed and shared) if active else not observed, 'cache activation evidence failed'
+          assert all(v==['PASS']*3 for v in summary.values()), 'one or more complete browser cycles failed' 
+          PY_CYCLES
+          cat > incoming/original.sh <<'SCRIPT'
+          set -euo pipefail
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1280x1024x24 -nolisten tcp >/out/xvfb.log 2>&1 &
+          export DISPLAY=:77 WINEPREFIX="$HOME/original-smoke"
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll
+          export WINEDEBUG=+timestamp,+seh
+          export HANGOVER_PE_RO_CACHE=1 CASE_MODE=app-core-coexistence
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          export JAVA_TOOL_OPTIONS='-Xint -Dprism.order=sw -Dprism.lcdtext=false -Dprism.subpixeltext=off'
+          sleep 2
+          hangover-wine --version
+          timeout -k 5s 180s hangover-wine wineboot -i > /out/wineboot.log 2>&1
+          cp /incoming/installer.exe "$WINEPREFIX/drive_c/installer.exe"
+          set +e
+          timeout -k 5s 300s hangover-wine 'C:\installer.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- '/DIR=C:\incogniton-test' > /out/installer.log 2>&1
+          rc=$?
+          set -e
+          printf 'INSTALLER_EXIT=%s\n' "$rc" | tee /out/results.txt
+          app="$(find "$WINEPREFIX/drive_c" -type f -iname Incogniton.exe -print -quit)"
+          if [ -z "$app" ]; then echo INSTALLER_NO_APP | tee -a /out/results.txt; exit 1; fi
+          printf 'APP_EXE=%s\n' "$app" | tee -a /out/results.txt
+          find "$(dirname "$app")" -maxdepth 3 -type f \( -name '*.jar' -o -name '*.cfg' -o -name 'java.exe' \) > /out/app-layout.txt
+          if [ "$rc" -ne 0 ]; then echo INSTALLER_NOT_CLEAN | tee -a /out/results.txt; exit 1; fi
+          timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          timeout -k 5s 1100s hangover-wine "$app" > /out/application.log 2>&1 &
+          launcher=$!
+          # Record whether an actual bundled browser exists, never substitute external Chrome.
+          find "$WINEPREFIX/drive_c" -type f \( -iname 'chrome.exe' -o -iname 'chromium.exe' -o -iname 'incogniton-browser.exe' -o -iname 'chrome.dll' \) > /out/browser-inventory.txt
+          if [ ! -s /out/browser-inventory.txt ]; then echo NO_MATCHING_BUNDLED_BROWSER_FILENAME >> /out/browser-inventory.txt; fi
+          reg=''
+          for i in $(seq 1 40); do
+            xwininfo -root -tree >> /out/window-samples.txt 2>&1 || true
+            reg="$(xdotool search --onlyvisible --name 'Incogniton.*Create Account' 2>/dev/null | head -n 1 || true)"
+            [ -n "$reg" ] && break
+            kill -0 "$launcher" 2>/dev/null || break
+            sleep 2
+          done
+          if [ -z "$reg" ]; then
+            echo REGISTRATION_WINDOW_NOT_FOUND | tee -a /out/results.txt
+            timeout 5s import -window root /out/window-latest.png || true
+            exit 1
+          fi
+          sleep 3
+          xdotool getwindowname "$reg" | tee /out/registration-title.txt
+          xdotool getwindowgeometry --shell "$reg" | tee /out/registration-geometry.txt
+          timeout 8s import -window root /out/registration-before.png
+          # Coordinates were measured from run 52109353777 at 560x580.
+          # Fail safely rather than click elsewhere when geometry differs.
+          grep -qx 'WIDTH=560' /out/registration-geometry.txt
+          grep -qx 'HEIGHT=580' /out/registration-geometry.txt
+          printf 'REGISTRATION_WINDOW=%s\n' "$reg" | tee -a /out/results.txt
+          xdotool mousemove --window "$reg" 350 535 click 1
+          login=''
+          for i in $(seq 1 30); do
+            xwininfo -root -tree >> /out/window-samples.txt 2>&1 || true
+            login="$(xdotool search --onlyvisible --name 'Incogniton.*(Log[ -]?in|Sign[ -]?in)' 2>/dev/null | head -n 1 || true)"
+            [ -n "$login" ] && break
+            kill -0 "$launcher" 2>/dev/null || break
+            sleep 2
+          done
+          sleep 2
+          timeout 8s import -window root /out/login-after-click.png
+          xwininfo -root -tree > /out/login-window-tree.txt || true
+          if [ -z "$login" ]; then echo LOGIN_TITLE_NOT_DETECTED | tee -a /out/results.txt; exit 1; fi
+          xdotool getwindowname "$login" | tee /out/login-title.txt
+          printf 'LOGIN_WINDOW=%s\n' "$login" | tee -a /out/results.txt
+          sleep 5
+          kill -0 "$launcher"
+          echo REGISTRATION_TO_LOGIN_WINDOW_OK | tee -a /out/results.txt
+          # No credentials are entered, no form is submitted, no account is accessed.
+          # The verified browser is launched independently, NOT by authenticated Incogniton.
+          cp -a /incoming/core157 "$HOME/core157"
+          sha256sum "$app" "$(dirname "$app")/app/incogniton-v5.jar" > /out/installed-app-before.sha256
+          export APP_LAUNCHER_PID="$launcher"
+          set +e
+          python /incoming/cycles.py
+          core_rc=$?
+          set -e
+          printf 'COEXISTENCE_EXIT=%s\n' "$core_rc" | tee -a /out/results.txt
+          sha256sum -c /out/installed-app-before.sha256 | tee /out/installed-app-after.txt
+          printf '%s  %s\n' '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5' "$HOME/core157/$(cat /out/chrome.exe-relative-path.txt)" | sha256sum -c | tee /out/core-after-exe.txt
+          printf '%s  %s\n' '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19' "$HOME/core157/$(cat /out/chrome.dll-relative-path.txt)" | sha256sum -c | tee /out/core-after-dll.txt
+          timeout 8s import -window root /out/login-after-core-cycles.png || true
+          if kill -0 "$launcher" 2>/dev/null; then echo LAUNCHER_ALIVE_AT_SAMPLE_END | tee -a /out/results.txt; else
+            set +e
+            wait "$launcher"
+            rc=$?
+            set -e
+            printf 'LAUNCHER_EXIT=%s\n' "$rc" | tee -a /out/results.txt
+          fi
+          timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+          cat /out/results.txt
+          exit "$core_rc"
+          SCRIPT
+          chmod a+r incoming/original.sh incoming/cycles.py
+          chmod a+w evidence
+          timeout -k 5s 1500s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-original-local bash /incoming/original.sh 2>&1 | tee evidence/container.log
+      - name: Preserve diagnostic evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: incogniton-ec-range-guard-coexistence-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+
