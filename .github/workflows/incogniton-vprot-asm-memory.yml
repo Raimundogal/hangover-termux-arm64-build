@@ -1,0 +1,499 @@
+name: Hangover 11.16 Win64 incremental memory checks
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-vprot-asm-memory.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-vprot-asm-memory
+  cancel-in-progress: false
+jobs:
+  probes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Build exit, output and incremental memory probes with GNU binutils
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
+          mkdir -p probes
+          cat > probes/probe.s <<'ASM'
+          .text
+          .global main
+          main:
+            subq $40, %rsp
+            movl $42, %ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          ASM
+          printf 'LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess\n' > probes/kernel32.def
+          x86_64-w64-mingw32-dlltool -d probes/kernel32.def -l probes/kernel32.a
+          x86_64-w64-mingw32-as -o probes/probe.o probes/probe.s
+          x86_64-w64-mingw32-ld --entry main --subsystem console -o probes/probe.exe probes/probe.o probes/kernel32.a
+          file probes/probe.exe
+          cat > probes/write.s <<'ASM'
+          .text
+          .global main
+          main:
+            subq $56, %rsp
+            movl $-11, %ecx
+            call *__imp_GetStdHandle(%rip)
+            movq %rax, %rcx
+            leaq message(%rip), %rdx
+            movl $message_len, %r8d
+            leaq 40(%rsp), %r9
+            movq $0, 32(%rsp)
+            call *__imp_WriteFile(%rip)
+            testl %eax, %eax
+            jz fail
+            movl $43, %ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          fail:
+            movl $44, %ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          .section .rdata,"dr"
+          message:
+            .ascii "PROBE_WRITE_OK\r\n"
+          .set message_len, .-message
+          ASM
+          printf 'LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess\nGetStdHandle\nWriteFile\n' > probes/kernel32-output.def
+          x86_64-w64-mingw32-dlltool -d probes/kernel32-output.def -l probes/kernel32-output.a
+          x86_64-w64-mingw32-as -o probes/write.o probes/write.s
+          x86_64-w64-mingw32-ld --entry main --subsystem console -o probes/write.exe probes/write.o probes/kernel32-output.a
+          cat > probes/memory.s <<'ASM'
+          .text
+          .global main
+          .macro mark label
+            movl $-11,%ecx
+            call *__imp_GetStdHandle(%rip)
+            movq %rax,%rcx
+            leaq \label(%rip),%rdx
+            movl $\label\()_len,%r8d
+            leaq 40(%rsp),%r9
+            movq $0,32(%rsp)
+            call *__imp_WriteFile(%rip)
+            testl %eax,%eax
+            jz fail
+            cmpl $\label\()_len,40(%rsp)
+            jne fail
+          .endm
+          .macro query state
+            movq %rdi,%rcx
+            leaq 64(%rsp),%rdx
+            movl $48,%r8d
+            call *__imp_VirtualQuery(%rip)
+            cmpq $48,%rax
+            jne fail
+            cmpl $\state,96(%rsp)
+            jne fail
+          .endm
+          .macro commit_block
+            movq %rdi,%rcx
+            movl $65536,%edx
+            movl $0x1000,%r8d
+            movl $4,%r9d
+            call *__imp_VirtualAlloc(%rip)
+            cmpq %rdi,%rax
+            jne fail
+            query 0x1000
+            cmpl $4,100(%rsp)
+            jne fail
+            movq %rdi,%rsi
+            movl $8192,%ecx
+          1:
+            cmpq $0,(%rsi)
+            jne fail
+            addq $8,%rsi
+            decl %ecx
+            jnz 1b
+          .endm
+          .macro protect mode,previous
+            movq %rdi,%rcx
+            movl $65536,%edx
+            movl $\mode,%r8d
+            leaq 48(%rsp),%r9
+            call *__imp_VirtualProtect(%rip)
+            testl %eax,%eax
+            jz fail
+            cmpl $\previous,48(%rsp)
+            jne fail
+            query 0x1000
+            cmpl $\mode,100(%rsp)
+            jne fail
+          .endm
+          main:
+            subq $120,%rsp
+            movl $50,%ebx
+            mark entry_ok
+            movl $1,%r12d
+          case_start:
+            movl $51,%ebx
+            mark reserving
+            xorl %ecx,%ecx
+            movabsq $0x300000000,%rdx
+            movl $0x2000,%r8d
+            movl %r12d,%r9d
+            call *__imp_VirtualAlloc(%rip)
+            testq %rax,%rax
+            jz fail
+            movq %rax,%r13
+            leaq offsets(%rip),%r14
+            xorl %r15d,%r15d
+          block_start:
+            movq (%r14,%r15,8),%rdi
+            addq %r13,%rdi
+            movl $52,%ebx
+            mark querying
+            query 0x2000
+            cmpl %r12d,80(%rsp)
+            jne fail
+            cmpq %r13,72(%rsp)
+            jne fail
+            movl $53,%ebx
+            mark committing
+            commit_block
+            movq %rdi,%rsi
+            movl $65536,%ecx
+            leal 33(%r15),%eax
+          2:
+            movb %al,(%rsi)
+            incq %rsi
+            decl %ecx
+            jnz 2b
+            movl $54,%ebx
+            mark protecting
+            protect 2,4
+            leal 33(%r15),%eax
+            cmpb %al,(%rdi)
+            jne fail
+            cmpb %al,65535(%rdi)
+            jne fail
+            protect 4,2
+            incl %r15d
+            cmpl $3,%r15d
+            jb block_start
+            movl $55,%ebx
+            mark decommitting
+            movq 8(%r14),%rdi
+            addq %r13,%rdi
+            movq %rdi,%rcx
+            movl $65536,%edx
+            movl $0x4000,%r8d
+            call *__imp_VirtualFree(%rip)
+            testl %eax,%eax
+            jz fail
+            query 0x2000
+            movl $56,%ebx
+            mark recommitting
+            commit_block
+            cmpb $33,(%r13)
+            jne fail
+            movq 16(%r14),%rsi
+            cmpb $35,65535(%r13,%rsi)
+            jne fail
+            movl $57,%ebx
+            mark releasing
+            movq %r13,%rcx
+            xorl %edx,%edx
+            movl $0x8000,%r8d
+            call *__imp_VirtualFree(%rip)
+            testl %eax,%eax
+            jz fail
+            movq %r13,%rdi
+            query 0x10000
+            cmpl $1,%r12d
+            jne finished
+            mark noaccess_ok
+            movl $4,%r12d
+            jmp case_start
+          finished:
+            mark readwrite_ok
+            mark semantics_ok
+            xorl %ecx,%ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          fail:
+            movl %ebx,%ecx
+            call *__imp_ExitProcess(%rip)
+            int3
+          .section .rdata,"dr"
+          .balign 8
+          offsets:
+            .quad 0,0x100010000,0x2ffff0000
+          entry_ok:
+            .ascii "VPROT_WIN64_ENTRY_OK\r\n"
+          .set entry_ok_len, .-entry_ok
+          reserving:
+            .ascii "VPROT_STEP_RESERVE\r\n"
+          .set reserving_len, .-reserving
+          querying:
+            .ascii "VPROT_STEP_QUERY\r\n"
+          .set querying_len, .-querying
+          committing:
+            .ascii "VPROT_STEP_COMMIT\r\n"
+          .set committing_len, .-committing
+          protecting:
+            .ascii "VPROT_STEP_PROTECT\r\n"
+          .set protecting_len, .-protecting
+          decommitting:
+            .ascii "VPROT_STEP_DECOMMIT\r\n"
+          .set decommitting_len, .-decommitting
+          recommitting:
+            .ascii "VPROT_STEP_RECOMMIT\r\n"
+          .set recommitting_len, .-recommitting
+          releasing:
+            .ascii "VPROT_STEP_RELEASE\r\n"
+          .set releasing_len, .-releasing
+          noaccess_ok:
+            .ascii "VPROT_CASE_NOACCESS_OK\r\n"
+          .set noaccess_ok_len, .-noaccess_ok
+          readwrite_ok:
+            .ascii "VPROT_CASE_READWRITE_OK\r\n"
+          .set readwrite_ok_len, .-readwrite_ok
+          semantics_ok:
+            .ascii "VPROT_WIN64_SEMANTICS_OK\r\n"
+          .set semantics_ok_len, .-semantics_ok
+          ASM
+          cat > probes/memory.def <<'DEF'
+          LIBRARY KERNEL32.dll
+          EXPORTS
+          ExitProcess
+          GetStdHandle
+          WriteFile
+          VirtualAlloc
+          VirtualQuery
+          VirtualProtect
+          VirtualFree
+          DEF
+          x86_64-w64-mingw32-dlltool -d probes/memory.def -l probes/memory.a
+          x86_64-w64-mingw32-as -o probes/memory.o probes/memory.s
+          x86_64-w64-mingw32-ld --entry main --subsystem console -o probes/memory.exe probes/memory.o probes/memory.a
+          for p in probes/probe.exe probes/write.exe probes/memory.exe; do
+            x86_64-w64-mingw32-objdump -p -d "$p" > "$p.txt"
+            test "$(grep -ic 'DLL Name:' "$p.txt")" = 1
+            grep -iq 'DLL Name: KERNEL32.dll' "$p.txt"
+          done
+          (cd probes && sha256sum probe.exe write.exe memory.exe > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vprot-asm-controls
+          path: probes/
+          retention-days: 7
+          if-no-files-found: error
+  differential:
+    needs: probes
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: reference-9002
+            run: 52276383693
+            artifact: hangover-ec-range-guard-debs-EXPERIMENTAL
+          - variant: candidate-9003
+            run: 52294778300
+            artifact: hangover-vprot-zero-discard-debs-EXPERIMENTAL
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          run-id: ${{ matrix.run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+      - uses: actions/download-artifact@v4
+        with:
+          name: vprot-asm-controls
+          path: incoming/controls
+      - name: Verify all archived inputs
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS) | tee evidence/package-checksums.txt
+          (cd incoming/controls && sha256sum -c SHA256SUMS) | tee evidence/control-checksums.txt
+          printf '%s\n' '${{ matrix.variant }}' > evidence/variant.txt
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          update_indexes() {
+            for attempt in 1 2 3; do
+              if apt-get -o Acquire::Retries=2 update; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+          update_indexes
+          apt-get install -y x11-repo
+          update_indexes
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y python
+          hangover-wine --version
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Validate controls and memory offline before testing optional discard
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > incoming/trace-summary.py <<'PY'
+          import hashlib, json, os, pathlib, re, struct
+          out=pathlib.Path('/out')
+          prefix=pathlib.Path(os.environ['WINEPREFIX'])
+          wine=pathlib.Path(os.environ['PREFIX'])/'opt/hangover-wine'
+          candidates={}
+          def pe(path):
+              with path.open('rb') as f:
+                  if f.read(2)!=b'MZ': return
+                  f.seek(0x3c); peoff=struct.unpack('<I',f.read(4))[0]
+                  f.seek(peoff)
+                  if f.read(4)!=b'PE\x00\x00': return
+                  machine,count,_,_,_,size,_=struct.unpack('<HHIIIHH',f.read(20))
+                  opt=f.read(size)
+                  if struct.unpack_from('<H',opt)[0] not in (0x10b,0x20b): return
+                  total=struct.unpack_from('<I',opt,56)[0]
+                  sections=[]
+                  for _ in range(count):
+                      sec=f.read(40)
+                      name=sec[:8].rstrip(b'\x00').decode(errors='replace')
+                      vsize,va,rawsize,raw=struct.unpack_from('<IIII',sec,8)
+                      sections.append((name,vsize,va,rawsize,raw))
+                  return machine,total,sections
+          def lookup(name):
+              if name not in candidates:
+                  paths=[]
+                  for root in (prefix/'drive_c'/'windows'/'system32', wine/'lib'/'wine'):
+                      if root.is_dir():
+                          paths+=list(root.rglob(name))
+                  candidates[name]=list(dict.fromkeys(paths))
+              return candidates[name]
+          results=[]
+          for log in sorted(out.glob('trace-*.log')):
+              data=log.read_text(errors='replace')
+              loads=[]
+              for line in data.splitlines():
+                  if 'loaddll:' not in line: continue
+                  m=re.search(r'Loaded L"([^"]+)" at (?:0x)?([0-9a-f]+)',line,re.I)
+                  if m:
+                      path=m[1].replace('\\\\','/').replace('\\','/')
+                      loads.append((int(m[2],16),path.rsplit('/',1)[-1].lower(),line))
+              exc=[]
+              for line in data.splitlines():
+                  m=re.search(r'Unhandled exception code\s+(?:0x)?c000001d.*?addr\s+(?:0x)?([0-9a-f]+)',line,re.I)
+                  if not m: continue
+                  addr=int(m[1],16)
+                  matches=[]
+                  for base,name,load in sorted(set(loads),reverse=True):
+                      if not 0<=addr-base<0x10000000: continue
+                      for path in lookup(name):
+                          try:
+                              info=pe(path)
+                              if not info: continue
+                              machine,size,sections=info
+                              rva=addr-base
+                              if rva>=size: continue
+                              row={'module':name,'mapping_base':hex(base),'rva':hex(rva),'machine':hex(machine),'file':str(path),'image_size':hex(size),'load_trace':load}
+                              for sec,vs,va,rs,raw in sections:
+                                  if va<=rva<va+rs:
+                                      offset=raw+rva-va
+                                      with path.open('rb') as f:
+                                          f.seek(offset); row['bytes_at_rva']=f.read(min(32,raw+rs-offset)).hex()
+                                      row['section']=sec; row['file_offset']=hex(offset)
+                                      break
+                              matches.append(row)
+                          except (OSError,ValueError,struct.error): pass
+                  closest=[{'base':hex(base),'module':name,'distance':hex(addr-base)} for base,name,_ in sorted(set(loads),reverse=True) if base<=addr][:4]
+                  exc.append({'address':hex(addr),'line':line,'matches':matches,'nearest_loaded_modules':closest})
+              results.append({'log':log.name,'loaded_module_records':len(loads),'entry_output':'VPROT_WIN64_ENTRY_OK' in data,'write_output':'PROBE_WRITE_OK' in data,'semantic_output':'VPROT_WIN64_SEMANTICS_OK' in data,'illegal_instructions':exc})
+          (out/'trace-summary.json').write_text(json.dumps(results,indent=2)+'\n')
+          for r in results:
+              print('DIAG_TRACE',r['log'],'loads',r['loaded_module_records'],'entry',r['entry_output'],'write',r['write_output'],'semantic',r['semantic_output'],'illegal',len(r['illegal_instructions']))
+              for e in r['illegal_instructions']:
+                  print('DIAG_ILLEGAL',e['address'],json.dumps(e['matches'] or e['nearest_loaded_modules']))
+          PY
+          cat > incoming/diagnostic.sh <<'SCRIPT'
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(id -u)" -ne 0
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1280x1024x24 -nolisten tcp >/out/xvfb.log 2>&1 &
+          export DISPLAY=:77 WINEPREFIX="$HOME/diagnostic-prefix"
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll
+          export HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=0
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          hangover-wine --version
+          sleep 2
+          timeout -k 5s 180s env WINEDEBUG=+timestamp,+seh,+loaddll hangover-wine wineboot -i > /out/wineboot.log 2>&1
+          cp /incoming/controls/probe.exe "$WINEPREFIX/drive_c/probe.exe"
+          cp /incoming/controls/write.exe "$WINEPREFIX/drive_c/write.exe"
+          cp /incoming/controls/memory.exe "$WINEPREFIX/drive_c/memory.exe"
+          trap 'python /incoming/trace-summary.py' EXIT
+          run_case() {
+            local label="$1" exe="$2" mode="$3" expected="$4" rc
+            local log="/out/trace-$label.log"
+            timeout -k 2s 10s "$PREFIX/opt/hangover-wine/bin/wineserver" -k || true
+            set +e
+            timeout -k 5s 120s env HANGOVER_VPROT_ZERO_DISCARD="$mode" HANGOVER_VPROT_DIAG=1 WINEDEBUG=+timestamp,+seh,+loaddll,warn+virtual hangover-wine "$exe" > "$log" 2>&1
+            rc=$?
+            set -e
+            printf '%s exit=%s expected=%s discard=%s\n' "$label" "$rc" "$expected" "$mode" | tee -a /out/status.txt
+            grep -E '^VPROT_|PROBE_WRITE_OK|Unhandled exception code|dispatch_exception.*c000001d' "$log" | tail -n 40 | tee -a /out/status.txt || true
+            test "$rc" = "$expected"
+            if grep -q 'Unhandled exception code' "$log"; then exit 1; fi
+            if [ "$mode" = 0 ] && grep -q 'INC_VPROT_FILL.*discarded=1' "$log"; then exit 1; fi
+            if [ "$expected" = 0 ]; then
+              for marker in WIN64_ENTRY_OK CASE_NOACCESS_OK CASE_READWRITE_OK WIN64_SEMANTICS_OK; do
+                grep -q "^VPROT_$marker" "$log"
+              done
+              test "$(grep -c '^VPROT_STEP_PROTECT' "$log")" = 6
+            fi
+          }
+          run_case exit42 'C:\probe.exe' 0 42
+          run_case write43 'C:\write.exe' 0 43
+          grep -q 'PROBE_WRITE_OK' /out/trace-write43.log
+          run_case memory-off 'C:\memory.exe' 0 0
+          if grep -qx 'candidate-9003' /out/variant.txt; then
+            grep -q 'INC_VPROT_FILL' /out/trace-memory-off.log
+            run_case memory-on 'C:\memory.exe' 1 0
+            grep -q 'INC_VPROT_FILL.*discarded=1' /out/trace-memory-on.log
+            grep -c 'INC_VPROT_FILL.*discarded=1' /out/trace-memory-on.log > /out/discards.txt
+          fi
+          echo MEMORY_CHECKS_COMPLETE | tee -a /out/status.txt
+          SCRIPT
+          chmod a+r incoming/diagnostic.sh incoming/trace-summary.py
+          chmod a+r evidence/variant.txt
+          chmod a+w evidence
+          timeout -k 5s 900s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-original-local bash /incoming/diagnostic.sh 2>&1 | tee evidence/container.log
+      - name: Preserve differential logs and module evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: incogniton-vprot-asm-${{ matrix.variant }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
