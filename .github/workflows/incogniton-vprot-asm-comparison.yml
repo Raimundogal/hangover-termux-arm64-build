@@ -40,7 +40,7 @@ jobs:
           echo '1425280c7cb087dbbd48042b935a127c89c576d58ae22755691122c4fbbc8338  incoming/hangover-wine_11.16_aarch64.deb' | sha256sum -c
           cp incoming/vprot-test/SHA256SUMS evidence/vprot-test.sha256
           cp incoming/SHA256SUMS evidence/
-          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 240 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o incoming/installer.exe -w '%{url_effective}\n' https://incogniton.com/incognitondownloadwin5 | sed 's/?.*//' > evidence/installer-source.txt
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 240 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o incoming/installer.exe -w '%{url_effective}\n' https://incogniton-application-pull-zone.b-cdn.net/application/5.0.2.0/win/installer.exe | sed 's/?.*//' > evidence/installer-source.txt
           sha256sum incoming/installer.exe | tee evidence/installer-sha256.txt
           file incoming/installer.exe | tee evidence/installer-type.txt
           grep -q 'PE32' evidence/installer-type.txt
