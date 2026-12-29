@@ -313,6 +313,9 @@ jobs:
           sha256sum incoming/Kit9003/kit.sh | tee evidence/script.sha256
           cat > incoming/smoke.sh <<'ENDTEST'
           set -euo pipefail
+          ulimit -v 201326592
+          ulimit -Sv
+          ulimit -Hv
           export DISPLAY=:77 WINEPREFIX="$HOME/ci-sentinel"
           mkdir "$WINEPREFIX"
           echo intact > "$WINEPREFIX/canary"
@@ -559,7 +562,7 @@ jobs:
           chmod -R a+rX incoming/Kit9003
           chmod a+r incoming/smoke.sh
           chmod a+w evidence
-          timeout -k 5s 1100s docker run --rm --network none --ulimit as=206158430208:206158430208 --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-original-local bash /incoming/smoke.sh 2>&1 | tee evidence/kit-test.log
+          timeout -k 5s 1100s docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" -v "$PWD/evidence:/out" hangover-original-local bash /incoming/smoke.sh 2>&1 | tee evidence/kit-test.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
