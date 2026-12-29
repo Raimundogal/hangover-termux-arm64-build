@@ -1,0 +1,176 @@
+name: Hangover 11.16 9003 build and verify AArch64 39-bit guest kernel
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-kernel39-9003.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-kernel39-9003
+  cancel-in-progress: false
+jobs:
+  original:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - name: Compile minimal Ubuntu kernel for QEMU and verify guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence linux
+          uname -a
+          if test -r /dev/kvm && test -w /dev/kvm; then echo KVM_AVAILABLE; else echo TCG_ONLY; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends linux-source-6.8.0 qemu-system-arm busybox-static bison flex bc libelf-dev libssl-dev cpio
+          dpkg-query -W linux-source-6.8.0 qemu-system-arm busybox-static | tee evidence/packages.txt
+          src=$(find /usr/src/ -name 'linux-source-6.8*.tar.*' |head -1)
+          test -s "$src"
+          sha256sum "$src" > evidence/source.sha256
+          tar -xf "$src" -C linux --strip-components=1
+          cd linux
+          cat > ../evidence/guest.config <<'CFG'
+          CONFIG_EXPERT=y
+          CONFIG_64BIT=y
+          CONFIG_ARM64_4K_PAGES=y
+          CONFIG_ARM64_VA_BITS_39=y
+          CONFIG_ARM64_PA_BITS_48=y
+          CONFIG_SMP=y
+          CONFIG_NR_CPUS=8
+          CONFIG_MULTIUSER=y
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_CROSS_MEMORY_ATTACH=y
+          CONFIG_FUTEX=y
+          CONFIG_FUTEX_PI=y
+          CONFIG_EPOLL=y
+          CONFIG_SIGNALFD=y
+          CONFIG_TIMERFD=y
+          CONFIG_EVENTFD=y
+          CONFIG_SHMEM=y
+          CONFIG_AIO=y
+          CONFIG_IO_URING=y
+          CONFIG_ADVISE_SYSCALLS=y
+          CONFIG_MEMBARRIER=y
+          CONFIG_KALLSYMS=y
+          CONFIG_PRINTK=y
+          CONFIG_BUG=y
+          CONFIG_COREDUMP=y
+          CONFIG_ELF_CORE=y
+          CONFIG_BINFMT_ELF=y
+          CONFIG_BINFMT_SCRIPT=y
+          CONFIG_BLK_DEV_INITRD=y
+          CONFIG_RD_GZIP=y
+          CONFIG_BLOCK=y
+          CONFIG_BLK_DEV=y
+          CONFIG_VIRTIO_MENU=y
+          CONFIG_VIRTIO_MMIO=y
+          CONFIG_VIRTIO_BLK=y
+          CONFIG_ARCH_VIRT=y
+          CONFIG_ARM_PSCI_FW=y
+          CONFIG_ARM_GENERIC_TIMER=y
+          CONFIG_TTY=y
+          CONFIG_UNIX98_PTYS=y
+          CONFIG_SERIAL_AMBA_PL011=y
+          CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_PROC_FS=y
+          CONFIG_PROC_PAGE_MONITOR=y
+          CONFIG_SYSFS=y
+          CONFIG_TMPFS=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_EXT4_FS=y
+          CONFIG_FILE_LOCKING=y
+          CONFIG_FSNOTIFY=y
+          CONFIG_INOTIFY_USER=y
+          CONFIG_DNOTIFY=y
+          CONFIG_SYSCTL=y
+          CONFIG_PROC_SYSCTL=y
+          CONFIG_NET=y
+          CONFIG_UNIX=y
+          CONFIG_INET=y
+          CONFIG_IPV6=y
+          CONFIG_PACKET=y
+          CONFIG_SECCOMP=y
+          CONFIG_SECCOMP_FILTER=y
+          CONFIG_NAMESPACES=y
+          CONFIG_UTS_NS=y
+          CONFIG_USER_NS=y
+          CONFIG_PID_NS=y
+          CONFIG_NET_NS=y
+          CONFIG_IPC_NS=y
+          CONFIG_TIME_NS=y
+          CONFIG_POSIX_TIMERS=y
+          CONFIG_HIGH_RES_TIMERS=y
+          CONFIG_KUSER_HELPERS=y
+          CONFIG_RSEQ=y
+          CONFIG_FHANDLE=y
+          CONFIG_MMU=y
+          CONFIG_RELOCATABLE=y
+          CONFIG_RANDOMIZE_BASE=y
+          CONFIG_ELF_CORE=y
+          CONFIG_KCMP=y
+          CONFIG_BASE_FULL=y
+          CONFIG_SCHED_CORE=y
+          CONFIG_UNIX_DIAG=y
+          CONFIG_MEMFD_CREATE=y
+          CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS=y
+          CONFIG_STACKPROTECTOR=y
+          CONFIG_STACKPROTECTOR_STRONG=y
+          CONFIG_STRICT_KERNEL_RWX=y
+          CONFIG_STRICT_MODULE_RWX=y
+          CONFIG_MADVISE=y
+          CONFIG_ARM64_HW_AFDBM=y
+          CONFIG_ARM64_LSE_ATOMICS=y
+          CONFIG_ARM64_PTR_AUTH=y
+          CONFIG_ARM64_BTI=y
+          CONFIG_ARM64_MTE=y
+          CONFIG_ASYMMETRIC_KEY_TYPE=y
+          CONFIG_HZ_250=y
+          CONFIG_SYSFS_SYSCALL=y
+          CONFIG_ELF_CORE=y
+          CONFIG_FUTEX_PRIVATE_HASH=y
+          CONFIG_SYSVIPC_SYSCTL=y
+          CONFIG_VIRTIO_RANDOM=y
+          CONFIG_HW_RANDOM=y
+          CONFIG_HW_RANDOM_VIRTIO=y
+          CONFIG_IKCONFIG=y
+          CONFIG_IKCONFIG_PROC=y
+          CONFIG_KEXEC=n
+          CONFIG_LOCALVERSION="-incogniton39"
+          CFG
+          KCONFIG_ALLCONFIG=../evidence/guest.config make ARCH=arm64 allnoconfig
+          grep -E 'VA_BITS|PL011|4K_PAGES|VIRTIO|EXT4_FS|ARCH_VIRT|BINFMT_ELF|CONFIG_NET=|CONFIG_PRINTK|ARM_PSCI' .config
+          grep -qx 'CONFIG_ARM64_VA_BITS=39' .config
+          cp .config ../evidence/kernel.config
+          make -s -j4 ARCH=arm64 Image
+          cp arch/arm64/boot/Image ../evidence/Image
+          cd ..
+          mkdir -p root/{dev,proc,sys,tmp,bin}
+          cp /bin/busybox root/bin/
+          ln -s busybox root/bin/sh
+          cat > root/init <<'INIT'
+          #!/bin/sh
+          /bin/busybox mount -t devtmpfs devtmpfs /dev
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox uname -a
+          /bin/busybox zcat /proc/config.gz | /bin/busybox grep -E 'ARM64_VA_BITS=|4K_PAGES='
+          /bin/busybox tail -n 4 /proc/self/maps
+          echo GUEST39_BOOT_OK
+          /bin/busybox poweroff -f
+          INIT
+          chmod +x root/init
+          (cd root && find . | cpio --quiet -o -H newc | gzip -1) > ram.gz
+          sha256sum evidence/Image > evidence/Image.sha256
+          timeout 100s qemu-system-aarch64 -machine virt -cpu cortex-a76 -m 1024 -smp 2 -accel tcg -nographic -nic none -no-reboot -kernel evidence/Image -initrd ram.gz -append 'console=ttyAMA0 earlycon=pl011,0x9000000 panic=2' | tee evidence/boot.log
+          grep -q GUEST39_BOOT_OK evidence/boot.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: guest39
+          path: evidence/
+          retention-days: 7
