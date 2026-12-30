@@ -1,0 +1,117 @@
+name: Hangover RC3 offline 157 ARM64 reproducibility rc3-stack
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-rc3-stack.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-rc3-stack
+  cancel-in-progress: false
+jobs:
+  original:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: rc3js39, bits: 39, top: 38, kernel: 52551696219}
+    runs-on: ubuntu-24.04-arm
+    env:
+      BITS: ${{ matrix.bits }}
+      TOPBIT: ${{ matrix.top }}
+      VARIANT: ${{ matrix.variant }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-rc3-bionic-debs-EXPERIMENTAL
+          run-id: 52783492129
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-vprot-zero-discard-debs-EXPERIMENTAL
+          run-id: 52294778300
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: previous
+      - run: |
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          (cd previous && sha256sum -c SHA256SUMS)
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          update_indexes() {
+            for attempt in 1 2 3; do
+              if apt-get -o Acquire::Retries=2 update; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+          update_indexes
+          apt-get install -y x11-repo
+          update_indexes
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y xorg-xwininfo gdb xdotool python
+          command -v xdotool
+          command -v gdb
+          hangover-wine --version
+          apt-get remove -y hangover hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64
+          test ! -x "$PREFIX/opt/hangover-wine/bin/wine"
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Compare Wine initialization inside clean Bionic environments
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir lab
+          cat > lab/check.sh <<'CHECK'
+          set -eu
+          test "$(id -u)" != 0
+          export DISPLAY=:77
+          Xvfb :77 -screen 0 1080x1945x24 -nolisten tcp >/dev/null 2>&1 &
+          sleep 2
+          B="$HOME/test"
+          mkdir -p "$B/home" "$B/runtime"
+          for f in /input/hangover*.deb;do dpkg-deb -x "$f" "$B/runtime";done
+          R="$B/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          export HOME="$B/home" WINEPREFIX="$B/home/prefix"
+          export WINELOADER="$R/bin/wine" WINESERVER="$R/bin/wineserver" PATH="$R/bin:$PREFIX/bin"
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          export WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all,err+all,+loaddll,+seh
+          if [[ "$1" == fex ]]; then export HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll;fi
+          "$WINELOADER" --version
+          set +e
+          cd "$B"
+          ulimit -c 0
+          timeout 110s gdb -nx -batch -iex 'set auto-load off' -ex 'set pagination off' -ex 'set startup-with-shell off' -ex 'run' -ex 'bt 14' --args "$WINELOADER" wineboot -i > "$B/results" 2>&1
+          tail -25 "$B/results" |sed -E 's/0x[0-9a-fA-F]+/ADDR/g'|tail -18|cut -c1-160
+          exit 0
+          CHECK
+          chmod a+r lab/check.sh
+          for pair in incoming:fex;do
+            dir=${pair%:*}
+            echo "TEST $pair"
+            docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/$dir:/input:ro" -v "$PWD/lab:/lab:ro" hangover-original-local bash /lab/check.sh "${pair#*:}" | tee "evidence/$pair.log"
+          done
