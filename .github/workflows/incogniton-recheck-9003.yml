@@ -1,0 +1,662 @@
+name: Hangover 11.16 9003 offline 157 ARM64 reproducibility recheck-9003
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-recheck-9003.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-recheck-9003
+  cancel-in-progress: false
+jobs:
+  original:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: normal39, bits: 39, top: 38, kernel: 52551696219}
+          - {variant: plain39, bits: 39, top: 38, kernel: 52551696219}
+          - {variant: repeat39, bits: 39, top: 38, kernel: 52551696219}
+          - {variant: canvas39, bits: 39, top: 38, kernel: 52551696219}
+    runs-on: ubuntu-24.04-arm
+    env:
+      BITS: ${{ matrix.bits }}
+      TOPBIT: ${{ matrix.top }}
+      VARIANT: ${{ matrix.variant }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-vprot-zero-discard-debs-EXPERIMENTAL
+          run-id: 52294778300
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest${{ matrix.bits }}
+          run-id: ${{ matrix.kernel }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: evidence
+      - name: Fetch and verify official Windows installer
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          echo '1425280c7cb087dbbd48042b935a127c89c576d58ae22755691122c4fbbc8338  incoming/hangover-wine_11.16_aarch64.deb' | sha256sum -c
+          cp incoming/SHA256SUMS evidence/
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 240 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o incoming/installer.exe -w '%{url_effective}\n' https://incogniton-application-pull-zone.b-cdn.net/application/5.0.2.0/win/installer.exe | sed 's/?.*//' > evidence/installer-source.txt
+          sha256sum incoming/installer.exe | tee evidence/installer-sha256.txt
+          file incoming/installer.exe | tee evidence/installer-type.txt
+          grep -q 'PE32' evidence/installer-type.txt
+          echo "b667ceb3764fa59503a789171ecb96c08a01f998052ac1831e0a8d6bbbd6ecef  incoming/installer.exe" | sha256sum -c | tee evidence/current-installer-match.txt
+          sudo apt-get update
+          sudo apt-get install -y innoextract osslsigncode python3-pefile
+          # Sectigo EV code-signing cross-certificate, from its official KB:
+          # https://www.sectigo.com/knowledge-base/detail/Sectigo-Public-Intermediates-and-Roots
+          # Never trust a certificate taken from the installer as a new root.
+          mkdir -p incoming/cert-check
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://support.sectigo.com/sfc/servlet.shepherd/version/download/068Ui000013AcrP' || curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 90 --max-filesize 1048576 -o incoming/cert-check/sectigo-download 'https://comodoca.my.salesforce.com/sfc/p/1N000002Ljih/a/Ui00000Po2l1/9zoKIeuZHGyaFbkcW73uyrS16mq_NMnmUXXMx6Yxjlw'
+          file incoming/cert-check/sectigo-download | tee evidence/sectigo-download-type.txt
+          sha256sum incoming/cert-check/sectigo-download > evidence/sectigo-download-sha256.txt
+          python3 - <<'PY'
+          import io, pathlib, re, subprocess, zipfile
+          base = pathlib.Path('incoming/cert-check')
+          raw = (base/'sectigo-download').read_bytes()
+          candidates = [raw]
+          if zipfile.is_zipfile(io.BytesIO(raw)):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for member in z.infolist():
+                      if not member.is_dir() and 0 < member.file_size <= 1024*1024:
+                          candidates.append(z.read(member))
+          selected = set()
+          for candidate in candidates:
+              blocks = re.findall(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', candidate, re.S)
+              for block in blocks or [candidate]:
+                  for fmt in ('PEM', 'DER'):
+                      p = subprocess.run(['openssl','x509','-inform',fmt,'-outform','PEM'],input=block,capture_output=True)
+                      if p.returncode:
+                          continue
+                      pem = p.stdout
+                      s = subprocess.check_output(['openssl','x509','-noout','-subject','-issuer','-nameopt','RFC2253'],input=pem,text=False).decode()
+                      if ('subject=CN=Sectigo Public Code Signing Root R46,' in s
+                          and 'issuer=CN=USERTrust RSA Certification Authority,' in s):
+                          selected.add(pem)
+                      break
+          if len(selected) != 1:
+              raise SystemExit(f'Expected exactly one distinct R46/USERTrust cross-certificate, found {len(selected)}')
+          (base/'r46-cross.pem').write_bytes(selected.pop())
+          PY
+          openssl x509 -in incoming/cert-check/r46-cross.pem -noout -subject -issuer -serial -dates -fingerprint -sha256 | tee evidence/sectigo-cross-certificate.txt
+          # Require cryptographic chaining to the pre-existing system trust store.
+          # No -partial_chain, no self-signed root addition, no system trust changes.
+          openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem | tee evidence/sectigo-cross-verify.txt
+          cat /etc/ssl/certs/ca-certificates.crt incoming/cert-check/r46-cross.pem > incoming/cert-check/temporary-ca.pem
+          osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in incoming/installer.exe > evidence/authenticode.txt 2>&1 || { cat evidence/authenticode.txt; exit 1; }
+          grep -q 'Signature verification: ok' evidence/authenticode.txt
+          grep -q 'WorkingGreen B.V.' evidence/authenticode.txt
+          cat evidence/authenticode.txt
+          url='https://www.incogniton.com/157IncognitonWindows64Browser'
+          printf '%s\n' "$url" > evidence/core-source.txt
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 1 --max-time 300 --max-filesize 450000000 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -o browser.zip "$url"
+          echo 'e68e8a5430cedad918fd0537bd817cd420dab8c079c2e0b60e78189e71704a4a  browser.zip' | sha256sum -c | tee evidence/core-hash-check.txt
+          sha256sum browser.zip > evidence/core-archive-sha256.txt
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+          root=pathlib.Path('extracted')
+          root.mkdir()
+          with zipfile.ZipFile('browser.zip') as z:
+              if len(z.infolist())>50000 or sum(i.file_size for i in z.infolist())>2500000000:
+                  raise SystemExit('archive too large')
+              for i in z.infolist():
+                  name=pathlib.PurePosixPath(i.filename.replace('\\','/'))
+                  if name.is_absolute() or '..' in name.parts or ':' in str(name):
+                      raise SystemExit('invalid archive path')
+                  target=root.joinpath(*name.parts)
+                  if i.is_dir():
+                      target.mkdir(parents=True,exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True,exist_ok=True)
+                      with z.open(i) as s,target.open('wb') as d:
+                          shutil.copyfileobj(s,d)
+          for name in ('chrome.exe','chrome.dll'):
+              matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()==name]
+              if len(matches)!=1:
+                  raise SystemExit(f'Expected one {name}, got {len(matches)}')
+              rel=matches[0].relative_to(root).as_posix()
+              pathlib.Path('evidence',name+'-relative-path.txt').write_text(rel+'\n')
+          # Preserve the whole distribution including the versioned DLL subtree.
+          shutil.copytree(root,'incoming/core157')
+          PY
+          exe="incoming/core157/$(cat evidence/chrome.exe-relative-path.txt)"
+          dll="incoming/core157/$(cat evidence/chrome.dll-relative-path.txt)"
+          printf '%s  %s\n' '0aa0a6f8093649f13d0fde5f7f018d17a92c3255c64627c20c9bc8c35cc334a5' "$exe" | sha256sum -c
+          printf '%s  %s\n' '22b73ed399071728739adff6f5421a1a5c4b709239f9c331c1dfbb7dd8d18a19' "$dll" | sha256sum -c
+          for bin in chrome.exe chrome.dll; do
+            target="incoming/core157/$(cat "evidence/$bin-relative-path.txt")"
+            osslsigncode verify -CAfile incoming/cert-check/temporary-ca.pem -in "$target" > "evidence/$bin-authenticode.txt" 2>&1 || { cat "evidence/$bin-authenticode.txt"; exit 1; }
+            grep -q 'Signature verification: ok' "evidence/$bin-authenticode.txt"
+            grep -q 'WorkingGreen B.V.' "evidence/$bin-authenticode.txt"
+            echo "SIGNATURE_OK=$bin" | tee -a evidence/core-signatures.txt
+          done
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          update_indexes() {
+            for attempt in 1 2 3; do
+              if apt-get -o Acquire::Retries=2 update; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+          update_indexes
+          apt-get install -y x11-repo
+          update_indexes
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y xorg-xwininfo imagemagick xdotool python
+          command -v xdotool
+          command -v import
+          hangover-wine --version
+          apt-get remove -y hangover hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64
+          test ! -x "$PREFIX/opt/hangover-wine/bin/wine"
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Install verified 9003 offline and boot unprivileged Termux in ${{ matrix.bits }}-bit guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p incoming/Kit9003/paquetes
+          cp incoming/hangover*.deb incoming/Kit9003/paquetes/
+          cat > incoming/Kit9003/kit.sh <<'ENDKIT'
+          #!/data/data/com.termux/files/usr/bin/bash
+          # Ensayo 9003. Ejecutar mediante bash, nunca mediante source.
+          if [[ ${BASH_SOURCE[0]} != "$0" ]]; then echo "Usa bash kit.sh"; return 2; fi
+          set -euo pipefail
+          umask 077
+          DIR=$(cd -P -- "$(dirname -- "$0")" && pwd)
+          BASE="$HOME/.incogniton-lab-9003"
+          FLAG='INC-9003-4f9d70'
+          ROOT="$BASE/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          PREFIXDIR="$BASE/home/prefix"
+          APP="$PREFIXDIR/drive_c/incogniton-test"
+          INSTALL_HASH=b667ceb3764fa59503a789171ecb96c08a01f998052ac1831e0a8d6bbbd6ecef
+          URL='https://incogniton-application-pull-zone.b-cdn.net/application/5.0.2.0/win/installer.exe'
+          stop(){ echo "PARADA: $*" >&2; exit 1; }
+          valid(){ [[ -d "$BASE" && ! -L "$BASE" && -f "$BASE/id" && ! -L "$BASE/id" && "$(cat "$BASE/id")" == "$FLAG" ]] || stop "No se reconoce el laboratorio."; }
+          packages(){
+           (cd "$DIR/paquetes" && sha256sum --strict -c - <<'SUMS'
+          32ef3cecb2f012a2ee25ac7c8271141ad3dc24a2cad90abe92f8cec48544f956  ./hangover-libarm64ecfex_11.16_aarch64.deb
+          57cbca7a69a561ace996bea58051a8cad3af205dc36447268b1da6c0ba8adea9  ./hangover-libwow64fex_11.16_aarch64.deb
+          1425280c7cb087dbbd48042b935a127c89c576d58ae22755691122c4fbbc8338  ./hangover-wine_11.16_aarch64.deb
+          ea18510dd6725b4ba784de0b2f6d45b6e12d78a9fab8195e825009006ea59245  ./hangover-wowbox64_11.16_aarch64.deb
+          aed73d8520ac15014384f8788f996f15bd3067c7a745d7f0e85383c6c4ed38b0  ./hangover_11.16_aarch64.deb
+          SUMS
+           )
+          }
+          check_app(){
+           (cd "$APP" && sha256sum --strict -c - <<'SUMS'
+          d3eae59abb6eb96d29e3bf778b4a1ee088ee2ef4eafed728ef05ca93477dded4  Incogniton.exe
+          5d2b9f0a430f5e8b14b5a635cfbb0563bbf72b7e684c2455f582769ada02303d  app/incogniton-v5.jar
+          e66f719f6cfedc986d5f30012793d61ee4b26673de00cb9d28353a1b8833b496  runtime/bin/java.exe
+          SUMS
+           )
+          }
+          case "${1:-diagnostico}" in
+           verificar) packages; exit;;
+           diagnostico|preparar|instalar|abrir|estado|retirar) cmd=${1:-diagnostico};;
+           *) stop 'Opciones: diagnostico verificar preparar instalar abrir estado retirar';;
+          esac
+          [[ ${PREFIX:-} == /data/data/com.termux/files/usr && "$HOME" == /data/data/com.termux/files/home && $(id -u) != 0 && $(uname -m) == aarch64 ]] || stop 'Solo Termux estándar ARM64 sin root.'
+          [[ ! -L "$BASE" ]] || stop 'Ruta no válida.'
+          if [[ $cmd == estado ]]; then
+           if [[ ! -e "$BASE" ]]; then echo 'Sin laboratorio activo.'; exit; fi
+           valid
+           cat "$BASE/estado"
+           exit
+          fi
+          if [[ $cmd == diagnostico || $cmd == preparar ]]; then
+           for t in dpkg-deb dpkg-query sha256sum df awk timeout flock; do command -v "$t" >/dev/null || stop "Falta $t"; done
+           packages
+           page=$(getconf PAGESIZE 2>/dev/null || awk '/KernelPageSize/{print $2*1024;exit}' /proc/self/smaps)
+           echo "Arquitectura $(uname -m), página $page"
+           if [[ -x /system/bin/getprop ]]; then
+             echo "Modelo $(/system/bin/getprop ro.product.model), Android $(/system/bin/getprop ro.build.version.release), ABI $(/system/bin/getprop ro.product.cpu.abi)"
+             command -v termux-x11 >/dev/null || echo 'Aviso: no se detecta el comando termux-x11.'
+           fi
+           awk '/^(MemTotal|MemAvailable|SwapFree):/{print}' /proc/meminfo || true
+           free=$(df -Pk "$HOME" | awk 'END{print $4}')
+           echo "Espacio disponible: $free KiB"
+           missing=0
+           for dep in fontconfig freetype krb5 libandroid-spawn libc++ libgmp libgnutls libxcb libxcomposite libxcursor libxfixes libxrender opengl pulseaudio sdl2 vulkan-loader xorg-xrandr; do
+             if [[ $(dpkg-query -W -f='${Status}' "$dep" 2>/dev/null || true) != *'ok installed' ]]; then echo "Revisar dependencia: $dep"; missing=1; fi
+           done
+           [[ $missing == 0 ]] || stop 'Dependencias pendientes. No se ha instalado nada.'
+           [[ $page == 4096 ]] || stop 'Tamaño de página sin validar para este kit.'
+           [[ $free =~ ^[0-9]+$ && $free -ge 5242880 ]] || stop 'Se reservan 5 GiB libres como margen para el ensayo.'
+           [[ ! -e "$BASE" ]] || stop 'Ya existe una carpeta de laboratorio, no se sobrescribe.'
+           echo 'Diagnóstico previo correcto. X11 y ejecución se verifican aparte.'
+           [[ $cmd == preparar ]] || exit 0
+           mkdir -m 700 -- "$BASE"
+           printf '%s\n' "$FLAG" > "$BASE/id"
+           echo 'Preparación incompleta' > "$BASE/estado"
+          fi
+          valid
+          exec 8>>"$BASE/lock"
+          flock -n 8 || stop 'Hay otra operación en curso.'
+          if [[ $cmd == retirar ]]; then
+           if [[ -x "$ROOT/bin/wineserver" && -d "$PREFIXDIR" ]]; then
+              WINEPREFIX="$PREFIXDIR" HOME="$BASE/home" timeout 10 "$ROOT/bin/wineserver" -w || stop 'No se ha podido confirmar el cierre. No se mueve nada.'
+           fi
+           target="$BASE.retirado-$(date +%Y%m%d-%H%M%S)"
+           [[ ! -e "$target" && ! -L "$target" ]] || stop 'Ya existe la ubicación de retirada.'
+           mv -T -- "$BASE" "$target"
+           echo "Laboratorio retirado sin borrar. Copia privada: ${target##*/}"
+           exit 0
+          fi
+          if [[ $cmd == preparar ]]; then
+           mkdir -p "$BASE/home" "$BASE/logs" "$BASE/runtime"
+           for pkg in hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64 hangover; do
+             f="$DIR/paquetes/${pkg}_11.16_aarch64.deb"
+             [[ $(dpkg-deb -f "$f" Architecture) == aarch64 && $(dpkg-deb -f "$f" Version) == 11.16 ]] || stop "ABI o versión inesperada"
+             dpkg-deb -x "$f" "$BASE/runtime"
+           done
+          fi
+          for d in "$BASE/home" "$BASE/runtime" "$BASE/logs" "$PREFIXDIR"; do [[ ! -L "$d" ]] || stop 'Ruta de laboratorio enlazada.'; done
+          export HOME="$BASE/home" WINEPREFIX="$PREFIXDIR" WINELOADER="$ROOT/bin/wine" WINESERVER="$ROOT/bin/wineserver"
+          export PATH="$ROOT/bin:$PREFIX/bin" XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+          unset WINEDLLPATH WINEARCH WINE_SERVER_DIR
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          export JAVA_TOOL_OPTIONS='-Xint -Dprism.order=sw -Dprism.lcdtext=false -Dprism.subpixeltext=off'
+          export HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=1 WINEDEBUG=-all
+          export DISPLAY=${DISPLAY:-:0}
+          if [[ $cmd == preparar ]]; then
+           [[ -x "$WINELOADER" && -x "$WINESERVER" ]] || stop 'Faltan ejecutables.'
+           "$WINELOADER" --version | tee "$BASE/logs/version"
+           grep -q '11.16' "$BASE/logs/version" || stop 'Wine inesperado.'
+           echo 'Preparado' > "$BASE/estado"
+           echo 'Preparado sin instalar Incogniton.'
+           exit 0
+          fi
+          [[ "$DISPLAY" =~ ^:([0-9]+)(\.0)?$ ]] || stop 'Se necesita una pantalla X11 local.'
+          screen=${BASH_REMATCH[1]}
+          [[ -S "${TMPDIR:-$PREFIX/tmp}/.X11-unix/X$screen" ]] || xwininfo -root >/dev/null 2>&1 || stop 'X11 no está disponible en la pantalla local.'
+          if [[ $cmd == instalar ]]; then
+           [[ $(cat "$BASE/estado") == Preparado && ! -e "$PREFIXDIR" ]] || stop 'No se reutiliza ni sobrescribe un prefijo.'
+           src="$BASE/installer.exe"
+           if [[ -n ${2:-} ]]; then
+             [[ -f $2 ]] || stop 'Instalador local no encontrado.'
+             cp -- "$2" "$src"
+           else
+             curl --fail --proto '=https' --proto-redir '=https' --location --max-time 300 --max-filesize 260000000 --output "$src" "$URL"
+           fi
+           printf '%s  %s\n' "$INSTALL_HASH" "$src" | sha256sum -c - || stop 'Instalador distinto. No se ejecutó.'
+           echo 'Instalación incompleta' > "$BASE/estado"
+           timeout -k 5s 240s "$WINELOADER" wineboot -i > "$BASE/logs/boot" 2>&1 || stop 'Falló wineboot en el laboratorio.'
+           cp "$src" "$PREFIXDIR/drive_c/installer.exe"
+           timeout -k 5s 420s "$WINELOADER" 'C:\installer.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- '/DIR=C:\incogniton-test' > "$BASE/logs/instalacion" 2>&1 || stop 'Falló el instalador en el laboratorio.'
+           check_app
+           timeout 90 "$WINESERVER" -w || stop 'El servidor sigue ocupado.'
+           echo 'Instalado' > "$BASE/estado"
+           echo 'Instalación aislada verificada. Sin iniciar sesión.'
+           exit 0
+          fi
+          [[ $(cat "$BASE/estado") == Instalado ]] || stop 'Se requiere una instalación verificada.'
+          check_app
+          timeout 8 "$WINESERVER" -w || stop 'El servidor del laboratorio está ocupado.'
+          echo 'Inicio de la aplicación de laboratorio.'
+          "$WINELOADER" "$APP/Incogniton.exe" >/dev/null 2>&1
+          ENDKIT
+          sha256sum incoming/Kit9003/kit.sh | tee evidence/script.sha256
+          sha256sum -c evidence/Image.sha256
+          grep -qx "CONFIG_ARM64_VA_BITS=$BITS" evidence/kernel.config
+          sudo apt-get install -y --no-install-recommends qemu-system-arm busybox-static e2fsprogs
+          cat > incoming/setup39.sh <<'SETUP'
+          set -euo pipefail
+          export DISPLAY=:77
+          B="$HOME/.incogniton-lab-9003"
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1080x1945x24 -nolisten tcp >"$B-xvfb.log" 2>&1 &
+          sleep 2
+          xwininfo -root >/dev/null
+          cd /incoming/Kit9003
+          bash kit.sh preparar
+          bash kit.sh instalar /incoming/installer.exe
+          test "$(cat "$B/estado")" = Instalado
+          appdata=$(find "$B/home/prefix/drive_c/users" -type d -ipath '*/AppData/Roaming' ! -ipath '*/Public/*' -print -quit)
+          test -n "$appdata"
+          mkdir -p "$appdata/Incogniton/Incogniton/browser/157/win"
+          cp -r /incoming/core157/. "$appdata/Incogniton/Incogniton/browser/157/win/"
+          sed 's/-Xint /-Xint -Dprism.fontSizeLimit=1 /; /Incogniton.exe" >/s/ >.*//' kit.sh > "$B/abrir.sh"
+          echo PREPARED
+          SETUP
+          chmod -R a+rX incoming/Kit9003 incoming/core157
+          chmod a+r incoming/setup39.sh
+          box=va39-$GITHUB_RUN_ID
+          trap 'docker rm -f "$box" >/dev/null 2>&1 || true' EXIT
+          timeout 640s docker run --name "$box" --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" hangover-original-local bash /incoming/setup39.sh | tee evidence/preparation.log
+          mkdir guest-root
+          docker export "$box" | tar --no-same-owner -xf - -C guest-root
+          mkdir -p guest-root/{guest,proc,sys,tmp,dev,out}
+          cp /bin/busybox guest-root/guest/
+          cat > guest-root/guest/init <<'INIT'
+          #!/guest/busybox sh
+          BB=/guest/busybox
+          $BB mount -t devtmpfs devtmpfs /dev
+          $BB mount -t proc proc /proc
+          $BB mount -t sysfs sysfs /sys
+          $BB mkdir -p /dev/pts /dev/shm /out /tmp
+          $BB mount -t devpts devpts /dev/pts
+          $BB mount -t tmpfs -o size=512m tmpfs /dev/shm
+          $BB chmod 1777 /tmp /dev/shm
+          $BB ip link set lo up
+          $BB uname -a
+          $BB zcat /proc/config.gz | $BB grep -E 'ARM64_VA_BITS=|4K_PAGES='
+          $BB chown -R 1000:1000 /data/data/com.termux /out
+          export ANDROID_DATA=/data ANDROID_ROOT=/system HOME=/data/data/com.termux/files/home
+          export PREFIX=/data/data/com.termux/files/usr LANG=en_US.UTF-8 TZ=UTC TERM=xterm
+          export PATH="$PREFIX/bin" TMPDIR="$PREFIX/tmp"
+          cd "$HOME" || $BB poweroff -f
+          echo START_NONROOT
+          /guest/drop
+          echo "GUEST_RESULT=$?"
+          $BB sync
+          $BB poweroff -f
+          INIT
+          cat > drop.c <<'DROP'
+          #define _GNU_SOURCE
+          #include <unistd.h>
+          #include <stdio.h>
+          #include <sys/mman.h>
+          #include <errno.h>
+          #include <stdint.h>
+          #include <grp.h>
+          int main(void) {
+           if(setgroups(0,NULL)||setgid(1000)||setuid(1000)||getuid()!=1000)return 9;
+           for(int k=HIGHBIT;k<=BITCOUNT;k++){
+            void *where=(void *)(1ULL<<k);
+            void *p=mmap(where,4096,PROT_NONE,MAP_FIXED_NOREPLACE|MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+            printf("CHECKBITCOUNT bit=%d success=%d errno=%d uid=%d page=%ld\n",k,p==where,p==MAP_FAILED?errno:0,getuid(),sysconf(_SC_PAGESIZE));fflush(stdout);
+            if(k==HIGHBIT&&p!=where)return 10;
+            if(k==BITCOUNT&&(p!=MAP_FAILED||errno!=ENOMEM))return 11;
+            if(p!=MAP_FAILED)munmap(p,4096);
+           }
+           execl("/data/data/com.termux/files/usr/bin/bash","bash","/guest/test.sh",NULL);
+           perror("guest bash"); return 12;
+          }
+          DROP
+          sed -i "s/BITCOUNT/$BITS/g;s/HIGHBIT/$TOPBIT/g" drop.c
+          gcc -O2 -static drop.c -o guest-root/guest/drop
+          cat > guest-root/guest/test.sh <<'TEST'
+          set -euo pipefail
+          id
+          test "$(id -u)" = 1000
+          export DISPLAY=:78
+          B="$HOME/.incogniton-lab-9003"
+          echo GUEST_TERMUX_OK
+          python -c 'import sys; print(sys.version)'
+          Xvfb :78 -screen 0 1080x1945x24 -nolisten tcp >/out/x.log 2>&1 &
+          for i in $(seq 1 50); do
+            if xwininfo -root >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          xwininfo -root || { tail /out/x.log; exit 22; }
+          echo GUEST_X_OK
+          export HOME="$B/home" WINEPREFIX="$B/home/prefix"
+          R="$B/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          export WINELOADER="$R/bin/wine" WINESERVER="$R/bin/wineserver" PATH="$R/bin:$PREFIX/bin"
+          export HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=1
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe WINEDEBUG=-all,err+all
+          appdata=$(find "$WINEPREFIX/drive_c/users" -type d -ipath '*/AppData/Roaming' ! -ipath '*/Public/*' -print -quit)
+          test -n "$appdata"
+          export BROWSER_DIR="$appdata/Incogniton/Incogniton/browser/157/win"
+          test -f "$BROWSER_DIR/chrome.exe"
+          "$WINELOADER" --version
+          echo GUEST_WINE_OK
+          python -u - <<'ENDPY'
+          import os,re,sys,time,json,resource,pathlib,subprocess
+          from pathlib import Path
+          out=Path('/out')
+          prefix=Path(os.environ['WINEPREFIX'])
+          chrome=Path(os.environ['BROWSER_DIR'])/'chrome.exe'
+          def large_windows():
+              raw=subprocess.check_output(['xwininfo','-root','-tree'],text=True,timeout=20)
+              return {m[1]:m[2] for m in re.finditer(r'(?im)^\s*(0x[0-9a-f]+)\s+.*?\("([^"]+)"[^\n]*?\s(?:[3-9]\d{2}|\d{4})x\d{3,4}[+-]',raw) if m[1] and 'IsViewable' in subprocess.run(['xwininfo','-id',m[1]],capture_output=True,text=True,timeout=12).stdout}
+          def meta(path):
+              with path.open('rb') as f:
+                  def n(o,k=4):
+                      f.seek(o)
+                      return int.from_bytes(f.read(k),'little')
+                  if f.read(4)!=b'MDMP':return {}
+                  streams={n(i):n(i+8) for i in range(n(12),n(12)+12*min(256,n(8)),12)}
+                  if 6 not in streams:return {}
+                  e=streams[6]; addr=n(e+24,8)
+                  m=streams.get(4,0)
+                  region={'state':'unknown'}
+                  ml=streams.get(16)
+                  if ml and n(ml+4)>=48:
+                      for j in range(min(n(ml+8,8),1000000)):
+                          z=ml+n(ml)+j*n(ml+4)
+                          if n(z,8)<=addr<n(z,8)+n(z+24,8):
+                              region=dict(state={4096:'committed',8192:'reserved',65536:'free'}.get(n(z+32),'unknown'),kind={131072:'private',262144:'mapped',16777216:'image'}.get(n(z+40),'other'),protect=hex(n(z+36)))
+                              break
+                  role='unknown'
+                  cp=streams.get(0x43500001)
+                  def label(t):
+                      if not t or n(t)>48:return b''
+                      size=n(t);f.seek(t+4);return f.read(size).rstrip(b'\0')
+                  def annotations(d,stride):
+                      nonlocal role
+                      if not d:return
+                      for j in range(min(n(d),1024)):
+                          z=d+4+j*stride
+                          if label(n(z)) in (b'ptype',b'process_type'):
+                              v=label(n(z+stride-4))
+                              if v in (b'browser',b'renderer',b'gpu-process',b'utility',b'gpu',b'extension',b'crashpad-handler'):role=v.decode()
+                  if cp:
+                      annotations(n(cp+40),8)
+                      mods=n(cp+48)
+                      for j in range(min(n(mods),1024) if mods else 0):
+                          info=n(mods+12+j*12)
+                          if info:
+                              annotations(n(info+16),8)
+                              annotations(n(info+24),12)
+                  return dict(role=role,region=region,same_target=n(e+48,8)==addr,code=hex(n(e+8)),access=n(e+40,8) if n(e+32) else None,in_module=any(n(i,8)<=addr<n(i,8)+n(i+8) for i in range(m+4,m+4+108*min(n(m),4096),108)) if m else None)
+          def roles():
+              result=[]
+              for path in Path('/proc').glob('[0-9]*/cmdline'):
+                  try:
+                      cmd=path.read_bytes().lower()
+                      if b'chrome.exe' not in cmd:continue
+                      role=next((x for x in ('renderer','gpu-process','utility','crashpad-handler') if b'--type='+x.encode() in cmd),'unspecified')
+                      stat=(path.parent/'stat').read_text().rsplit(')',1)[1].split()
+                      result.append([int(path.parent.name),role,stat[0],int(stat[11])+int(stat[12]),int(stat[21])//256,int(stat[20])//1048576])
+                  except (OSError,ValueError,IndexError):continue
+              return sorted(result)
+          def sample():
+              count=0; sizes=[]; limits=set()
+              for path in Path('/proc').glob('[0-9]*/cmdline'):
+                  try:
+                      if b'chrome.exe' not in path.read_bytes().lower():continue
+                      stat=(path.parent/'status').read_text()
+                      sizes.append(int(re.search(r'VmSize:\s+(\d+)',stat)[1])//1024)
+                      limits.add((path.parent/'limits').read_text().split('Max address space')[1].split()[0])
+                      count+=1
+                  except (OSError,IndexError,TypeError):pass
+              return count,max(sizes,default=0),sorted(limits)
+          def combined_pss():
+              rows=[]
+              for p in Path('/proc').iterdir():
+                  if not p.name.isdigit(): continue
+                  try:
+                      if p.stat().st_uid!=os.getuid(): continue
+                      cmd=(p/'cmdline').read_bytes().replace(b'\x00',b' ').decode(errors='replace')
+                      m=re.search(r'^Pss:\s+(\d+)',(p/'smaps_rollup').read_text(),re.M)
+                      if not m: continue
+                      category='browser' if 'proba9003-' in cmd and 'chrome.exe' in cmd.lower() else ('application' if ('incogniton.exe' in cmd.lower() or 'java.exe' in cmd.lower() or 'javaw.exe' in cmd.lower()) else 'other')
+                      rows.append({'pid':int(p.name),'category':category,'pss_kib':int(m[1]),'cmd':cmd})
+                  except (OSError,ValueError): pass
+              return {'processes':rows,'total_pss_kib':sum(r['pss_kib'] for r in rows),'application_pss_kib':sum(r['pss_kib'] for r in rows if r['category']=='application'),'browser_pss_kib':sum(r['pss_kib'] for r in rows if r['category']=='browser')}
+          def usage():
+              return {k:v//1024 for k,v in combined_pss().items() if k.endswith('_kib')}
+          rows=[]
+          for cap,jitless in [(0,False)]:
+              idx=len(rows)
+              folder=prefix/'drive_c'/('proba9003-'+str(idx))
+              folder.mkdir()
+              args=[os.environ['WINELOADER'],str(chrome),'--no-first-run','--no-default-browser-check','--disable-gpu','--disable-features=EagerlyResolveCoreDllsImports','--optimization-guide-performance-class=8','--user-data-dir=C:\\'+folder.name,'about:blank']
+              (prefix/'drive_c/check.html').write_text("""<!doctype html><meta charset=utf-8><title>DOM-READY</title><body>checking<script>
+              let n=0;
+              function frame(){
+                  document.body.textContent='Tick '+(++n);
+                  document.title='ARMTEST-'+n;
+              }
+              frame();setInterval(frame,1000);
+              </script>""")
+              args[-1]='file:///C:/check.html'
+              if 'VARNAME' in ('repeat39','normal39','canvas39'):args.extend(['--enable-logging=stderr','--v=1'])
+              if 'VARNAME'!='normal39':args.append('--disable-extensions')
+              if 'VARNAME'=='canvas39':
+                  (prefix/'drive_c/check.html').write_text("""<!doctype html><title>DOM-READY</title><canvas id="c" width="360" height="120"></canvas><script>
+                  const g=document.querySelector('#c').getContext('2d',{willReadFrequently:true});
+                  let n=0;
+                  function frame(){
+                    const v=++n%160+60; g.fillStyle='rgb('+v+',0,0)'; g.fillRect(0,0,360,120);
+                    g.fillStyle='white';g.fillText('Guest ARM64 '+n,40,50);
+                    document.title=g.getImageData(1,1,1,1).data[0]===v?'ARMTEST-'+n:'BAD';
+                  }
+                  frame();setInterval(frame,1000);
+                  </script>""")
+              if jitless:args.insert(2,'--js-flags=--jitless')
+              old=large_windows()
+              log=prefix/('trial%d.txt'%idx)
+              row={'variant':'VARNAME','timeline':[],'guest_va_bits':BITCOUNT,'trial':idx,'jitless_requested':jitless,'baseline_MiB':usage(),'pass':False}
+              start=time.monotonic()
+              with log.open('wb') as f:
+                  p=subprocess.Popen(args,stdout=f,stderr=subprocess.STDOUT)
+                  try:
+                      row['pss_MiB']=[]
+                      window=None
+                      for i in range(400):
+                          if time.monotonic()-start>830:break
+                          if 'dump_s' not in row and any(folder.rglob('*.dmp')):row['dump_s']=round(time.monotonic()-start,1)
+                          if p.poll() is not None:break
+                          now=large_windows()
+                          row['timeline'].append([round(time.monotonic()-start,1),len(now),roles()])
+                          if window is None:
+                              new=[k for k in now if k not in old and 'chrome' in now[k].lower()]
+                              if new:
+                                  window=new[0]
+                                  row['first_s']=round(time.monotonic()-start,1)
+                                  row['sample']=sample()
+                          if i%15==0:print('STATUS',i,sample(),flush=True)
+                          if window and window not in now:
+                              row['lost_window']=True
+                              break
+                          if window:
+                              title=subprocess.run(['xdotool','getwindowname',window],capture_output=True,text=True,timeout=15).stdout
+                              if 'DOM-READY' in title:row.setdefault('dom_s',round(time.monotonic()-start,1))
+                              tick=re.search(r'ARMTEST-([0-9]+)',title)
+                              if tick:
+                                  row.setdefault('js_start_s',round(time.monotonic()-start,1))
+                                  row.setdefault('first_tick',int(tick[1]))
+                                  row['last_tick']=int(tick[1])
+                          if window and 'first_tick' in row and row['last_tick']>row['first_tick'] and time.monotonic()-start-row['js_start_s']>=60:
+                              row['visible_s']=round(time.monotonic()-start-row['first_s'],1)
+                              subprocess.run(['xdotool','windowfocus','--sync',window],check=True,timeout=15)
+                              assert int(subprocess.check_output(['xdotool','getwindowfocus'],text=True))==int(window,16)
+                              subprocess.run(['xdotool','key','--clearmodifiers','ctrl+shift+w'],timeout=5,check=True)
+                              row['close_requested_s']=round(time.monotonic()-start,1)
+                              row['pass']=p.wait(timeout=260)==0
+                              break
+                          time.sleep(3)
+                      if not window:print('CLASSES',sorted(set(large_windows().values())))
+          
+                  except Exception as ex:
+                      row['issue']=str(ex)[:140]
+              row['before_wait_s']=round(time.monotonic()-start,1)
+              for _ in range(15):
+                  if 'dump_s' not in row and any(folder.rglob('*.dmp')):row['dump_s']=round(time.monotonic()-start,1)
+                  if not roles():break
+                  time.sleep(3)
+              row['remaining']=len(roles())
+              row['end_sample']=sample()
+              row['end_pss']=usage()
+              time.sleep(3)
+              data=log.read_text(errors='replace')
+              row['exit']=p.poll()
+              from collections import Counter
+              events=Counter()
+              ordered=[]
+              for line in data.splitlines():
+                  match=re.search(r'(?:ERROR|WARNING|FATAL|VERBOSE\d+):[^\]]*?([A-Za-z0-9_]+\.cc)(?:\(|:)(\d+)',line)
+                  if match and ('VERBOSE' not in line or re.search('render_process|navigation_request|frame_host|child_process|gpu_process',match[1])):
+                      key=match[1]+'_'+match[2]
+                      events[key]+=1
+                      ordered.append(key)
+                  for needle in ('check.html','out of memory','renderer process crashed','render process gone','failed to launch','bad message','process exited','inc_signal_diag','inc_nested_diag','navigation failed','failed to reserve','exited unexpectedly','commitnavigation','didcommit','renderprocesshost::','renderprocesshostimpl::','crashed with','crashpad','page fault','failed to allocate'):
+                      if needle in line.lower():
+                          events[needle]+=1
+                          ordered.append(needle)
+              row['events']=events.most_common(100)
+              row['event_tail']=ordered[-40:]
+              row['log_size']=len(data)
+              row['close_issue']=row.get('issue','')!='' and 'last_tick' in row
+              row['flag_rejected']=bool(re.search(r'unrecognized flag|unknown flag|bad option',data,re.I))
+              row['saw_jitless_diagnostic']='jitless' in data.lower()
+              row['failure_counts']={k:data.lower().count(k) for k in ('fatal:','out of memory','exception','10051','tokenSecurityAttributes'.lower())}
+              row['failed_sizes']=sorted(set(re.findall(r'(?i)out of memory[^\n]*?size (?:0x)?([0-9a-f]+)',data)))
+              row['dumps']=[meta(x) for x in folder.rglob('*.dmp')]
+              row['clean']=row['pass'] and not row['dumps'] and not row['remaining'] and 'dump_s' not in row
+              row['login_present']=subprocess.run(['xdotool','search','--onlyvisible','--name','Incogniton.*(Log[ -]?in|Sign[ -]?in)'],stdout=subprocess.DEVNULL).returncode==0
+              print('TRIAL',json.dumps({k:v for k,v in row.items() if k!='timeline'}))
+              rows.append(row)
+              (out/'trials.json').write_text(json.dumps(rows,indent=2))
+              if p.poll() is None:break
+          
+          assert len(rows)==1
+          ENDPY
+          
+          TEST
+          sed -i "s/BITCOUNT/$BITS/g;s/VARNAME/$VARIANT/g" guest-root/guest/test.sh
+          chmod 755 guest-root/guest/{init,test.sh,drop}
+          df -h .
+          truncate -s 14G drive.raw
+          mkfs.ext4 -F -q -d guest-root drive.raw
+          timeout -k 15s 1270s qemu-system-aarch64 -machine virt -cpu cortex-a76 -m 5500 -smp 4 -accel tcg,thread=multi -nographic -nic none -no-reboot -kernel evidence/Image -drive if=none,file=drive.raw,format=raw,id=d0 -device virtio-blk-device,drive=d0 -device virtio-rng-device -append 'console=ttyAMA0 earlycon=pl011,0x9000000 panic=2 root=/dev/vda rw init=/guest/init' 2>&1 | tee evidence/serial.log
+          grep -q 'GUEST_RESULT=0' evidence/serial.log
+          debugfs -R 'cat /out/trials.json' drive.raw > evidence/trials.json
+          python3 -c 'import json; r=json.load(open("evidence/trials.json")); assert len(r)==1 and r[0]["guest_va_bits"]==int(__import__("os").environ["BITS"])'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: recheck-9003-${{ matrix.variant }}
+          path: |
+            evidence/serial.log
+            evidence/script.sha256
+            evidence/core-signatures.txt
+            evidence/Image.sha256
+            evidence/trials.json
+            evidence/preparation.log
+
