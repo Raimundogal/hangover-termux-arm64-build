@@ -1,0 +1,83 @@
+name: Incogniton 9003 native paint instrumentation control
+on:
+  push:
+    branches: [hangover-11.16-f322-egl]
+    paths: ['.github/workflows/incogniton-nativepaint-9003.yml']
+permissions: {}
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Validate page, console, X title and root pixels
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xdotool libx11-dev
+          export DISPLAY=:78
+          Xvfb :78 -screen 0 1080x1945x24 -nolisten tcp >/tmp/paint-x.log 2>&1 &
+          sleep 2
+          google-chrome --version
+          cat > check.html <<'HTML'
+          <!doctype html><meta charset=utf-8><title>DOM-READY</title><body>checking<script>
+              let n=0;
+              function frame(){
+                  document.body.textContent='Tick '+(++n);
+                  document.body.style.backgroundColor=n%2?'#2a9d8f':'#e76f51';
+                  document.title='ARMTEST-'+n;
+                  console.error('LOCALPAINT9003-'+n);
+              }
+              frame();setInterval(frame,1000);
+              </script>
+          HTML
+          python3 - <<'PYTHON'
+          import time,subprocess,tempfile
+          from pathlib import Path
+          import ctypes as c
+          X=c.CDLL('libX11.so')
+          P=c.c_void_p
+          U=c.c_ulong
+          I=c.c_int
+          X.XOpenDisplay.argtypes=[c.c_char_p];X.XOpenDisplay.restype=P
+          X.XDefaultRootWindow.argtypes=[P];X.XDefaultRootWindow.restype=U
+          X.XGetImage.argtypes=[P,U,I,I,c.c_uint,c.c_uint,U,I];X.XGetImage.restype=P
+          X.XGetPixel.argtypes=[P,I,I];X.XGetPixel.restype=U
+          X.XDestroyImage.argtypes=[P]
+          d=X.XOpenDisplay(None)
+          assert d
+          root=X.XDefaultRootWindow(d)
+          def color():
+              im=X.XGetImage(d,root,0,0,1080,1945,U(-1),2)
+              if not im:return 0
+              try:
+                  counts=[0,0]
+                  for y in range(80,1945,100):
+                      for x in range(40,1080,100):
+                          value=X.XGetPixel(im,x,y)&0xffffff
+                          if value==0x2a9d8f:counts[0]+=1
+                          if value==0xe76f51:counts[1]+=1
+                  return counts.index(max(counts))+1 if max(counts)>=5 else 0
+              finally:X.XDestroyImage(im)
+
+          for mode in ('tab','app'):
+              url=Path('check.html').resolve().as_uri()
+              with tempfile.TemporaryDirectory() as d, tempfile.TemporaryFile() as logs:
+                  proc=subprocess.Popen(['google-chrome','--no-first-run','--no-default-browser-check','--disable-gpu','--disable-background-networking','--enable-logging=stderr','--v=1','--user-data-dir='+d,('--app=' if mode=='app' else '')+url],stdout=logs,stderr=logs)
+                  try:
+                      colors=set()
+                      for i in range(60):
+                          time.sleep(0.5)
+                          colors.add(color())
+                          title=subprocess.run(['xdotool','search','--onlyvisible','--name','ARMTEST-[0-9]+'],capture_output=True).returncode==0
+                          logs.seek(0,2)
+                          if i>=10 and title and {1,2}<=colors:break
+                      proc.terminate()
+                      proc.wait(timeout=20)
+                      logs.seek(0)
+                      beats=logs.read().count(b'LOCALPAINT9003-')
+                      print("PAINT_RESULT",mode,sorted(colors),title,beats,flush=True)
+                      assert title and {1,2}<=colors and beats>=2
+                  finally:
+                      if proc.poll() is None:proc.kill();proc.wait()
+          PYTHON
