@@ -23,6 +23,10 @@ jobs:
           - {variant: nodiscard39, bits: 39, top: 38, kernel: 52551696219}
           - {variant: base48, bits: 48, top: 47, kernel: 52556146499}
     runs-on: ubuntu-24.04-arm
+    env:
+      BITS: ${{ matrix.bits }}
+      TOPBIT: ${{ matrix.top }}
+      VARIANT: ${{ matrix.variant }}
     timeout-minutes: 45
     steps:
       - uses: actions/download-artifact@v4
@@ -326,7 +330,7 @@ jobs:
           ENDKIT
           sha256sum incoming/Kit9003/kit.sh | tee evidence/script.sha256
           sha256sum -c evidence/Image.sha256
-          grep -qx 'CONFIG_ARM64_VA_BITS=${{ matrix.bits }}' evidence/kernel.config
+          grep -qx "CONFIG_ARM64_VA_BITS=$BITS" evidence/kernel.config
           sudo apt-get install -y --no-install-recommends qemu-system-arm busybox-static e2fsprogs
           cat > incoming/setup39.sh <<'SETUP'
           set -euo pipefail
@@ -390,18 +394,19 @@ jobs:
           #include <grp.h>
           int main(void) {
            if(setgroups(0,NULL)||setgid(1000)||setuid(1000)||getuid()!=1000)return 9;
-           for(int k=${{ matrix.top }};k<=${{ matrix.bits }};k++){
+           for(int k=HIGHBIT;k<=BITCOUNT;k++){
             void *where=(void *)(1ULL<<k);
             void *p=mmap(where,4096,PROT_NONE,MAP_FIXED_NOREPLACE|MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
-            printf("CHECK${{ matrix.bits }} bit=%d success=%d errno=%d uid=%d page=%ld\n",k,p==where,p==MAP_FAILED?errno:0,getuid(),sysconf(_SC_PAGESIZE));fflush(stdout);
-            if(k==${{ matrix.top }}&&p!=where)return 10;
-            if(k==${{ matrix.bits }}&&(p!=MAP_FAILED||errno!=ENOMEM))return 11;
+            printf("CHECKBITCOUNT bit=%d success=%d errno=%d uid=%d page=%ld\n",k,p==where,p==MAP_FAILED?errno:0,getuid(),sysconf(_SC_PAGESIZE));fflush(stdout);
+            if(k==HIGHBIT&&p!=where)return 10;
+            if(k==BITCOUNT&&(p!=MAP_FAILED||errno!=ENOMEM))return 11;
             if(p!=MAP_FAILED)munmap(p,4096);
            }
            execl("/data/data/com.termux/files/usr/bin/bash","bash","/guest/test.sh",NULL);
            perror("guest bash"); return 12;
           }
           DROP
+          sed -i "s/BITCOUNT/$BITS/g;s/HIGHBIT/$TOPBIT/g" drop.c
           gcc -O2 -static drop.c -o guest-root/guest/drop
           cat > guest-root/guest/test.sh <<'TEST'
           set -euo pipefail
@@ -422,7 +427,7 @@ jobs:
           R="$B/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
           export WINELOADER="$R/bin/wine" WINESERVER="$R/bin/wineserver" PATH="$R/bin:$PREFIX/bin"
           export HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=1
-          case "${{ matrix.variant }}" in
+          case "VARNAME" in
             nocache39) unset HANGOVER_PE_RO_CACHE ;;
             nodiscard39) unset HANGOVER_VPROT_ZERO_DISCARD ;;
           esac
@@ -537,7 +542,7 @@ jobs:
               if jitless:args.insert(2,'--js-flags=--jitless')
               old=large_windows()
               log=prefix/('trial%d.txt'%idx)
-              row={'variant':'${{ matrix.variant }}','timeline':[],'guest_va_bits':${{ matrix.bits }},'trial':idx,'jitless_requested':jitless,'baseline_MiB':usage(),'pass':False}
+              row={'variant':'VARNAME','timeline':[],'guest_va_bits':BITCOUNT,'trial':idx,'jitless_requested':jitless,'baseline_MiB':usage(),'pass':False}
               start=time.monotonic()
               with log.open('wb') as f:
                   p=subprocess.Popen(args,stdout=f,stderr=subprocess.STDOUT)
@@ -600,6 +605,7 @@ jobs:
           ENDPY
           
           TEST
+          sed -i "s/BITCOUNT/$BITS/g;s/VARNAME/$VARIANT/g" guest-root/guest/test.sh
           chmod 755 guest-root/guest/{init,test.sh,drop}
           df -h .
           truncate -s 14G drive.raw
@@ -607,7 +613,7 @@ jobs:
           timeout -k 15s 1270s qemu-system-aarch64 -machine virt -cpu cortex-a76 -m 5500 -smp 4 -accel tcg,thread=multi -nographic -nic none -no-reboot -kernel evidence/Image -drive if=none,file=drive.raw,format=raw,id=d0 -device virtio-blk-device,drive=d0 -device virtio-rng-device -append 'console=ttyAMA0 earlycon=pl011,0x9000000 panic=2 root=/dev/vda rw init=/guest/init' 2>&1 | tee evidence/serial.log
           grep -q 'GUEST_RESULT=0' evidence/serial.log
           debugfs -R 'cat /out/trials.json' drive.raw > evidence/trials.json
-          python3 -c 'import json; r=json.load(open("evidence/trials.json")); assert len(r)==1 and r[0]["guest_va_bits"]==${{ matrix.bits }}'
+          python3 -c 'import json; r=json.load(open("evidence/trials.json")); assert len(r)==1 and r[0]["guest_va_bits"]==int(__import__("os").environ["BITS"])'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
