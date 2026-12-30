@@ -1,0 +1,208 @@
+name: Hangover 12.0-rc3 ARM64 preloader A/B and two fresh boots
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-rc3-high.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-rc3-high-build
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+      TERMUX_COMMIT: 737ee7771f3e85983cd8a5c04c594841955f842c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare official Termux source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git init termux-packages
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TERMUX_COMMIT"
+          git -C termux-packages checkout --detach FETCH_HEAD
+          test "$(git -C termux-packages rev-parse HEAD)" = "$TERMUX_COMMIT"
+          cp -a recipe/. termux-packages/x11-packages/hangover-wine/
+          dir=termux-packages/x11-packages/hangover-wine
+          mv "$dir/0004-f322877-egl.patch" evidence/already-upstream.patch
+          sed -i -e '/^# Hangover 11.16/c# Hangover RC3 provides UseEGL upstream.' -e 's/TERMUX_PKG_VERSION="11.16"/TERMUX_PKG_VERSION="12.0~rc3"/' \
+            -e 's/21e4dd77a9d1d4897194d5751e03a5fc6cdec4390889ad6a652b87d05aa0bb4d/1746a2f0c2d7c45c48e3f7979e0871e26d52cbf75392784cd321d552db324f40/' \
+            -e 's/ecde5846b2f1b23d394fede04a52cbf31853076b85e98d53a391d9e758345488/26621ef9cca8b72f5087147490c6296f4d5b7db481cafaa0cddae755eff71417/' "$dir/build.sh"
+          sed -i '/^termux_step_make() {/,$d' "$dir/build.sh"
+          cat >> "$dir/build.sh" <<'SPECIAL'
+          termux_step_make() {
+            make -j4 loader/wine-preloader
+            out="$TERMUX_SCRIPTDIR/pretest"
+            mkdir -p "$out"
+            cp loader/wine-preloader "$out/control"
+            aarch64-linux-android-clang -std=gnu23 -o "$out/high" loader/preloader.o loader/preloader_mac.o -static -nostartfiles -nodefaultlibs -Wl,--image-base=0x7d7d000000 -Wl,--rosegment
+            exit 0
+          }
+          SPECIAL
+          cp -a "$dir" evidence/recipe
+          git -C termux-packages diff -- x11-packages/hangover-wine | tee evidence/recipe.diff
+          bash -n termux-packages/x11-packages/hangover-wine/build.sh
+          df -h .
+      - name: Make room in disposable hosted runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h .
+          if [ "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -lt 26 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+      - name: Build with official Termux container
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd termux-packages
+          docker pull "$TERMUX_BUILDER_IMAGE_NAME" 2>&1 | tee ../evidence/image.log || exit 1
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -i -j4 --library bionic hangover-wine 2>&1 | tee ../evidence/build.log
+      - name: Check segments
+        run: |
+          cd termux-packages/pretest
+          readelf -lW high
+          sha256sum high control > SHA256SUMS
+          python3 - <<'PY'
+          import struct
+          b=open('high','rb').read()
+          _,_,arch,_,pc,off,_,_,_,sz,n=struct.unpack_from('<16sHHIQQQIHHH',b)
+          assert arch==183 and 2**33<=pc<2**39
+          segments=[struct.unpack_from('<IIQQQQQQ',b,off+sz*i) for i in range(n)]
+          assert any(t==1 and f&1 and v<=pc<v+m for t,f,o,v,p,z,m,a in segments)
+          assert all(2**33<=v and v+m<2**39 for t,f,o,v,p,z,m,a in segments if t==1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc3-high-loader
+          path: termux-packages/pretest/
+          retention-days: 7
+      - name: Preserve build logs even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-rc3-high-build-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+  boot:
+    needs: package
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rc3-high-loader
+          path: lab
+      - run: cd lab && sha256sum -c SHA256SUMS
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-rc3-bionic-debs-EXPERIMENTAL
+          run-id: 52783492129
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-vprot-zero-discard-debs-EXPERIMENTAL
+          run-id: 52294778300
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: previous
+      - run: |
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          (cd previous && sha256sum -c SHA256SUMS)
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          update_indexes() {
+            for attempt in 1 2 3; do
+              if apt-get -o Acquire::Retries=2 update; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+          update_indexes
+          apt-get install -y x11-repo
+          update_indexes
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y xorg-xwininfo gdb xdotool python
+          command -v xdotool
+          command -v gdb
+          hangover-wine --version
+          apt-get remove -y hangover hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64
+          test ! -x "$PREFIX/opt/hangover-wine/bin/wine"
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Compare Wine initialization inside clean Bionic environments
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lab
+          cat > lab/check.sh <<'CHECK'
+          set -eu
+          test "$(id -u)" != 0
+          export DISPLAY=:77
+          Xvfb :77 -screen 0 1080x1945x24 -nolisten tcp >/dev/null 2>&1 &
+          sleep 2
+          B="$HOME/test"
+          mkdir -p "$B/home" "$B/runtime"
+          for f in /input/hangover*.deb;do dpkg-deb -x "$f" "$B/runtime";done
+          R="$B/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          export HOME="$B/home" WINEPREFIX="$B/home/prefix"
+          export WINELOADER="$R/bin/wine" WINESERVER="$R/bin/wineserver" PATH="$R/bin:$PREFIX/bin"
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          export WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all,err+all,+loaddll,+seh
+          if [[ "$1" == fex ]]; then export HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll;fi
+          "$WINELOADER" --version
+          dst="$R/lib/wine/aarch64-unix/wine-preloader"
+          sha256sum "$dst" /lab/control /lab/high
+          install -m755 /lab/high "$dst"
+          export WINEDEBUG=-all,err+all
+          set +e
+          timeout -k 4 120 "$WINELOADER" wineboot -i > "$B/results" 2>&1
+          rc=$?
+          echo "wineboot=$rc"
+          head -10 "$B/results" |cut -c1-150
+          tail -6 "$B/results"|cut -c1-150
+          if [[ $rc != 0 ]];then exit 1;fi
+          timeout 45 "$WINESERVER" -w
+          rc=$?
+          echo "wait=$rc"
+          test "$rc" = 0 || exit 1
+          test -s "$WINEPREFIX/system.reg"
+          exit $?
+          CHECK
+          chmod a+r lab/*
+          bad=0
+          for n in 1 2;do
+            echo "Fresh boot $n"
+            docker run --rm --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/input:ro" -v "$PWD/lab:/lab:ro" hangover-original-local bash /lab/check.sh fex || bad=1
+          done
+          exit "$bad"
