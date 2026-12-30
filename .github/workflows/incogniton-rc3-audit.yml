@@ -1,0 +1,60 @@
+name: Hangover 12.0-rc3 Termux Bionic preflight
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-rc3-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-rc3-audit-build
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+      TERMUX_COMMIT: 737ee7771f3e85983cd8a5c04c594841955f842c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare official Termux source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git init termux-packages
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TERMUX_COMMIT"
+          git -C termux-packages checkout --detach FETCH_HEAD
+          test "$(git -C termux-packages rev-parse HEAD)" = "$TERMUX_COMMIT"
+          cp -a recipe/. termux-packages/x11-packages/hangover-wine/
+          curl -fsSL --retry 2 https://api.github.com/repos/AndreRH/hangover/releases/tags/hangover-12.0-rc3 > release.json
+          jq -r '.assets[]|[.name,.digest]|@tsv' release.json |tee evidence/assets
+          curl -fsSL --retry 2 https://github.com/AndreRH/wine/archive/refs/tags/hangover-12.0-rc3.tar.gz -o wine.tar.gz
+          sha256sum wine.tar.gz |tee evidence/wine.sha256
+          mkdir source
+          tar xf wine.tar.gz --strip-components=1 -C source
+          for p in termux-packages/x11-packages/hangover-wine/*.patch; do
+            echo "PATCH $p"
+            patch -d source -p1 --batch --forward --fuzz=0 <"$p" || echo "NEEDS_PORT $p"
+          done
+          find source -name '*.rej' -exec cat {} + >evidence/rejects || true
+          grep -inE 'WINE.*EGL|DISABLE.*EGL|EGL.*DISABLE' source/dlls/winex11.drv/*.c || true
+          url=$(jq -r '.assets[]|select(.name|test("ubuntu.*arm64.tar$"))|.browser_download_url' release.json|head -1)
+          test -n "$url"
+          curl -fLsS --retry 2 "$url" -o pkg.tar
+          sha256sum pkg.tar
+          echo "$(jq -r --arg u "$url" '.assets[]|select(.browser_download_url==$u)|.digest' release.json|cut -d: -f2)  pkg.tar"|sha256sum -c
+          mkdir bins
+          tar -xf pkg.tar -C bins
+          find bins -name '*.deb' |sort
+          for deb in bins/*{fex,box64}*.deb;do dpkg-deb -c "$deb" |grep -E 'dll|\.so|copyright';done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: rc3-audit
+          path: evidence/
