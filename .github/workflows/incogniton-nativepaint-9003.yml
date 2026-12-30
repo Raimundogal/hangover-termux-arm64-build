@@ -62,7 +62,7 @@ jobs:
 
           for mode in ('tab','app'):
               url=Path('check.html').resolve().as_uri()
-              with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryFile() as logs:
+              with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir, tempfile.TemporaryFile() as logs:
                   proc=subprocess.Popen(['google-chrome','--no-first-run','--no-default-browser-check','--disable-gpu','--disable-background-networking','--enable-logging=stderr','--v=1','--user-data-dir='+tmpdir,('--app=' if mode=='app' else '')+url],stdout=logs,stderr=logs)
                   try:
                       colors=set()
@@ -74,6 +74,7 @@ jobs:
                           if i>=10 and title and {1,2}<=colors:break
                       proc.terminate()
                       proc.wait(timeout=20)
+                      time.sleep(3)
                       logs.seek(0)
                       beats=logs.read().count(b'LOCALPAINT9003-')
                       print("PAINT_RESULT",mode,sorted(colors),title,beats,flush=True)
