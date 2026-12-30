@@ -1,0 +1,423 @@
+name: Hangover 11.16 9003 offline 157 ARM64 reproducibility childvm-9003
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-childvm-9003.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-childvm-9003
+  cancel-in-progress: false
+jobs:
+  original:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: trace39, bits: 39, top: 38, kernel: 52551696219}
+
+          - {variant: trace48, bits: 48, top: 47, kernel: 52556146499}
+    runs-on: ubuntu-24.04-arm
+    env:
+      BITS: ${{ matrix.bits }}
+      TOPBIT: ${{ matrix.top }}
+      VARIANT: ${{ matrix.variant }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hangover-vprot-zero-discard-debs-EXPERIMENTAL
+          run-id: 52294778300
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest${{ matrix.bits }}
+          run-id: ${{ matrix.kernel }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: evidence
+      - name: Compile independent x64 control and verify 9003
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          (cd incoming && sha256sum -c SHA256SUMS)
+          echo '1425280c7cb087dbbd48042b935a127c89c576d58ae22755691122c4fbbc8338  incoming/hangover-wine_11.16_aarch64.deb' | sha256sum -c
+          cp incoming/SHA256SUMS evidence/
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+          cat > evidence/children.c <<'CEND'
+          #include <windows.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          int main(int argc,char **argv){
+           SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+           if(argc==3){
+            int id=atoi(argv[1]), mode=atoi(argv[2]),got=0;
+            unsigned sizes[]={1376,512,256,128,64,32,16,8,4,2,1};
+            void *p=NULL;
+            if(mode){
+             for(unsigned j=0;j<sizeof sizes/sizeof *sizes;j++){
+              SIZE_T size=(SIZE_T)sizes[j]<<30;
+              p=VirtualAlloc(NULL,size,MEM_RESERVE,PAGE_NOACCESS);
+              if(p){MEMORY_BASIC_INFORMATION mi;
+               if(!VirtualQuery(p,&mi,sizeof mi)||mi.State!=MEM_RESERVE||mi.RegionSize<size)return 21;
+               got=sizes[j];break;}
+              printf("REFUSE %d %u %lu\n",id,sizes[j],GetLastError());fflush(stdout);
+             }
+             if(!p)return 22;
+            }
+            Sleep(400);
+            if(p&&!VirtualFree(p,0,MEM_RELEASE))return 23;
+            printf("DONE %d %d\n",id,got);fflush(stdout);return 0;
+           }
+           char exe[MAX_PATH];if(!GetModuleFileNameA(NULL,exe,sizeof exe))return 30;
+           int fail=0;
+           for(int round=0;round<6;round++){
+            PROCESS_INFORMATION pi[2]={0};
+            for(int j=0;j<2;j++){
+             STARTUPINFOA si={0};si.cb=sizeof si;
+             char args[128];int id=2*round+j;
+             snprintf(args,sizeof args,"children.exe %d %d",id,round%2);
+             if(!CreateProcessA(exe,args,NULL,NULL,TRUE,0,NULL,NULL,&si,&pi[j])){
+              printf("STARTFAIL %d %lu\n",id,GetLastError());fail++;continue;
+             }
+             CloseHandle(pi[j].hThread);
+            }
+            for(int j=0;j<2;j++)if(pi[j].hProcess){
+             DWORD rc=999;DWORD w=WaitForSingleObject(pi[j].hProcess,120000);
+             if(w==WAIT_OBJECT_0)GetExitCodeProcess(pi[j].hProcess,&rc);
+             printf("EXIT %d %lu %lu\n",2*round+j,w,rc);fflush(stdout);
+             if(rc)fail++;
+             CloseHandle(pi[j].hProcess);
+            }
+           }
+           return fail?31:0;
+          }
+          CEND
+          x86_64-w64-mingw32-gcc-posix -O2 -Wall -static -Wl,--no-insert-timestamp evidence/children.c -o incoming/children.exe
+          sha256sum incoming/children.exe > evidence/probe.sha256
+          file incoming/children.exe
+      - name: Prepare disposable Bionic ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          IMAGE=termux/termux-docker@sha256:79a8f193dbe58ff951313341e5951588183b3a48debc082395939fdf415f2f32
+          # Reuse the non-root runtime entrypoint that passed run 52104951282.
+          # The online preparation container never receives the Windows installer.
+          mkdir -p setup-only
+          cp incoming/*.deb setup-only/
+          cat > setup-only/prepare.sh <<'SCRIPT'
+          set -eux
+          id
+          test "$(id -u)" -ne 0
+          update_indexes() {
+            for attempt in 1 2 3; do
+              if apt-get -o Acquire::Retries=2 update; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+          update_indexes
+          apt-get install -y x11-repo
+          update_indexes
+          apt-get install -y /setup/*.deb xorg-server-xvfb
+          apt-get install -y xorg-xwininfo imagemagick xdotool python
+          command -v xdotool
+          command -v import
+          hangover-wine --version
+          apt-get remove -y hangover hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64
+          test ! -x "$PREFIX/opt/hangover-wine/bin/wine"
+          SCRIPT
+          chmod a+r setup-only/*
+          docker pull --platform linux/arm64 "$IMAGE"
+          prep=incogniton-prep-$GITHUB_RUN_ID
+          trap 'docker rm -f "$prep" >/dev/null 2>&1 || true' EXIT
+          docker run --name "$prep" --platform linux/arm64 -v "$PWD/setup-only:/setup:ro" "$IMAGE" bash /setup/prepare.sh 2>&1 | tee evidence/image.log
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$prep")" = 0
+          docker commit "$prep" hangover-original-local | tee evidence/prepared-image-id.txt
+          docker image inspect hangover-original-local --format '{{json .Config.User}} {{json .Config.Entrypoint}}' | tee evidence/prepared-image-entrypoint.txt
+      - name: Install verified 9003 offline and boot unprivileged Termux in ${{ matrix.bits }}-bit guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p incoming/Kit9003/paquetes
+          cp incoming/hangover*.deb incoming/Kit9003/paquetes/
+          cat > incoming/Kit9003/kit.sh <<'ENDKIT'
+          #!/data/data/com.termux/files/usr/bin/bash
+          # Ensayo 9003. Ejecutar mediante bash, nunca mediante source.
+          if [[ ${BASH_SOURCE[0]} != "$0" ]]; then echo "Usa bash kit.sh"; return 2; fi
+          set -euo pipefail
+          umask 077
+          DIR=$(cd -P -- "$(dirname -- "$0")" && pwd)
+          BASE="$HOME/.incogniton-lab-9003"
+          FLAG='INC-9003-4f9d70'
+          ROOT="$BASE/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          PREFIXDIR="$BASE/home/prefix"
+          APP="$PREFIXDIR/drive_c/incogniton-test"
+          INSTALL_HASH=b667ceb3764fa59503a789171ecb96c08a01f998052ac1831e0a8d6bbbd6ecef
+          URL='https://incogniton-application-pull-zone.b-cdn.net/application/5.0.2.0/win/installer.exe'
+          stop(){ echo "PARADA: $*" >&2; exit 1; }
+          valid(){ [[ -d "$BASE" && ! -L "$BASE" && -f "$BASE/id" && ! -L "$BASE/id" && "$(cat "$BASE/id")" == "$FLAG" ]] || stop "No se reconoce el laboratorio."; }
+          packages(){
+           (cd "$DIR/paquetes" && sha256sum --strict -c - <<'SUMS'
+          32ef3cecb2f012a2ee25ac7c8271141ad3dc24a2cad90abe92f8cec48544f956  ./hangover-libarm64ecfex_11.16_aarch64.deb
+          57cbca7a69a561ace996bea58051a8cad3af205dc36447268b1da6c0ba8adea9  ./hangover-libwow64fex_11.16_aarch64.deb
+          1425280c7cb087dbbd48042b935a127c89c576d58ae22755691122c4fbbc8338  ./hangover-wine_11.16_aarch64.deb
+          ea18510dd6725b4ba784de0b2f6d45b6e12d78a9fab8195e825009006ea59245  ./hangover-wowbox64_11.16_aarch64.deb
+          aed73d8520ac15014384f8788f996f15bd3067c7a745d7f0e85383c6c4ed38b0  ./hangover_11.16_aarch64.deb
+          SUMS
+           )
+          }
+          check_app(){
+           (cd "$APP" && sha256sum --strict -c - <<'SUMS'
+          d3eae59abb6eb96d29e3bf778b4a1ee088ee2ef4eafed728ef05ca93477dded4  Incogniton.exe
+          5d2b9f0a430f5e8b14b5a635cfbb0563bbf72b7e684c2455f582769ada02303d  app/incogniton-v5.jar
+          e66f719f6cfedc986d5f30012793d61ee4b26673de00cb9d28353a1b8833b496  runtime/bin/java.exe
+          SUMS
+           )
+          }
+          case "${1:-diagnostico}" in
+           verificar) packages; exit;;
+           diagnostico|preparar|instalar|abrir|estado|retirar) cmd=${1:-diagnostico};;
+           *) stop 'Opciones: diagnostico verificar preparar instalar abrir estado retirar';;
+          esac
+          [[ ${PREFIX:-} == /data/data/com.termux/files/usr && "$HOME" == /data/data/com.termux/files/home && $(id -u) != 0 && $(uname -m) == aarch64 ]] || stop 'Solo Termux estándar ARM64 sin root.'
+          [[ ! -L "$BASE" ]] || stop 'Ruta no válida.'
+          if [[ $cmd == estado ]]; then
+           if [[ ! -e "$BASE" ]]; then echo 'Sin laboratorio activo.'; exit; fi
+           valid
+           cat "$BASE/estado"
+           exit
+          fi
+          if [[ $cmd == diagnostico || $cmd == preparar ]]; then
+           for t in dpkg-deb dpkg-query sha256sum df awk timeout flock; do command -v "$t" >/dev/null || stop "Falta $t"; done
+           packages
+           page=$(getconf PAGESIZE 2>/dev/null || awk '/KernelPageSize/{print $2*1024;exit}' /proc/self/smaps)
+           echo "Arquitectura $(uname -m), página $page"
+           if [[ -x /system/bin/getprop ]]; then
+             echo "Modelo $(/system/bin/getprop ro.product.model), Android $(/system/bin/getprop ro.build.version.release), ABI $(/system/bin/getprop ro.product.cpu.abi)"
+             command -v termux-x11 >/dev/null || echo 'Aviso: no se detecta el comando termux-x11.'
+           fi
+           awk '/^(MemTotal|MemAvailable|SwapFree):/{print}' /proc/meminfo || true
+           free=$(df -Pk "$HOME" | awk 'END{print $4}')
+           echo "Espacio disponible: $free KiB"
+           missing=0
+           for dep in fontconfig freetype krb5 libandroid-spawn libc++ libgmp libgnutls libxcb libxcomposite libxcursor libxfixes libxrender opengl pulseaudio sdl2 vulkan-loader xorg-xrandr; do
+             if [[ $(dpkg-query -W -f='${Status}' "$dep" 2>/dev/null || true) != *'ok installed' ]]; then echo "Revisar dependencia: $dep"; missing=1; fi
+           done
+           [[ $missing == 0 ]] || stop 'Dependencias pendientes. No se ha instalado nada.'
+           [[ $page == 4096 ]] || stop 'Tamaño de página sin validar para este kit.'
+           [[ $free =~ ^[0-9]+$ && $free -ge 5242880 ]] || stop 'Se reservan 5 GiB libres como margen para el ensayo.'
+           [[ ! -e "$BASE" ]] || stop 'Ya existe una carpeta de laboratorio, no se sobrescribe.'
+           echo 'Diagnóstico previo correcto. X11 y ejecución se verifican aparte.'
+           [[ $cmd == preparar ]] || exit 0
+           mkdir -m 700 -- "$BASE"
+           printf '%s\n' "$FLAG" > "$BASE/id"
+           echo 'Preparación incompleta' > "$BASE/estado"
+          fi
+          valid
+          exec 8>>"$BASE/lock"
+          flock -n 8 || stop 'Hay otra operación en curso.'
+          if [[ $cmd == retirar ]]; then
+           if [[ -x "$ROOT/bin/wineserver" && -d "$PREFIXDIR" ]]; then
+              WINEPREFIX="$PREFIXDIR" HOME="$BASE/home" timeout 10 "$ROOT/bin/wineserver" -w || stop 'No se ha podido confirmar el cierre. No se mueve nada.'
+           fi
+           target="$BASE.retirado-$(date +%Y%m%d-%H%M%S)"
+           [[ ! -e "$target" && ! -L "$target" ]] || stop 'Ya existe la ubicación de retirada.'
+           mv -T -- "$BASE" "$target"
+           echo "Laboratorio retirado sin borrar. Copia privada: ${target##*/}"
+           exit 0
+          fi
+          if [[ $cmd == preparar ]]; then
+           mkdir -p "$BASE/home" "$BASE/logs" "$BASE/runtime"
+           for pkg in hangover-wine hangover-libarm64ecfex hangover-libwow64fex hangover-wowbox64 hangover; do
+             f="$DIR/paquetes/${pkg}_11.16_aarch64.deb"
+             [[ $(dpkg-deb -f "$f" Architecture) == aarch64 && $(dpkg-deb -f "$f" Version) == 11.16 ]] || stop "ABI o versión inesperada"
+             dpkg-deb -x "$f" "$BASE/runtime"
+           done
+          fi
+          for d in "$BASE/home" "$BASE/runtime" "$BASE/logs" "$PREFIXDIR"; do [[ ! -L "$d" ]] || stop 'Ruta de laboratorio enlazada.'; done
+          export HOME="$BASE/home" WINEPREFIX="$PREFIXDIR" WINELOADER="$ROOT/bin/wine" WINESERVER="$ROOT/bin/wineserver"
+          export PATH="$ROOT/bin:$PREFIX/bin" XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+          unset WINEDLLPATH WINEARCH WINE_SERVER_DIR
+          export WINEDLLOVERRIDES='mscoree,mshtml=' HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          export JAVA_TOOL_OPTIONS='-Xint -Dprism.order=sw -Dprism.lcdtext=false -Dprism.subpixeltext=off'
+          export HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=1 WINEDEBUG=-all
+          export DISPLAY=${DISPLAY:-:0}
+          if [[ $cmd == preparar ]]; then
+           [[ -x "$WINELOADER" && -x "$WINESERVER" ]] || stop 'Faltan ejecutables.'
+           "$WINELOADER" --version | tee "$BASE/logs/version"
+           grep -q '11.16' "$BASE/logs/version" || stop 'Wine inesperado.'
+           echo 'Preparado' > "$BASE/estado"
+           echo 'Preparado sin instalar Incogniton.'
+           exit 0
+          fi
+          [[ "$DISPLAY" =~ ^:([0-9]+)(\.0)?$ ]] || stop 'Se necesita una pantalla X11 local.'
+          screen=${BASH_REMATCH[1]}
+          [[ -S "${TMPDIR:-$PREFIX/tmp}/.X11-unix/X$screen" ]] || xwininfo -root >/dev/null 2>&1 || stop 'X11 no está disponible en la pantalla local.'
+          if [[ $cmd == instalar ]]; then
+           [[ $(cat "$BASE/estado") == Preparado && ! -e "$PREFIXDIR" ]] || stop 'No se reutiliza ni sobrescribe un prefijo.'
+           src="$BASE/installer.exe"
+           if [[ -n ${2:-} ]]; then
+             [[ -f $2 ]] || stop 'Instalador local no encontrado.'
+             cp -- "$2" "$src"
+           else
+             curl --fail --proto '=https' --proto-redir '=https' --location --max-time 300 --max-filesize 260000000 --output "$src" "$URL"
+           fi
+           printf '%s  %s\n' "$INSTALL_HASH" "$src" | sha256sum -c - || stop 'Instalador distinto. No se ejecutó.'
+           echo 'Instalación incompleta' > "$BASE/estado"
+           timeout -k 5s 240s "$WINELOADER" wineboot -i > "$BASE/logs/boot" 2>&1 || stop 'Falló wineboot en el laboratorio.'
+           cp "$src" "$PREFIXDIR/drive_c/installer.exe"
+           timeout -k 5s 420s "$WINELOADER" 'C:\installer.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- '/DIR=C:\incogniton-test' > "$BASE/logs/instalacion" 2>&1 || stop 'Falló el instalador en el laboratorio.'
+           check_app
+           timeout 90 "$WINESERVER" -w || stop 'El servidor sigue ocupado.'
+           echo 'Instalado' > "$BASE/estado"
+           echo 'Instalación aislada verificada. Sin iniciar sesión.'
+           exit 0
+          fi
+          [[ $(cat "$BASE/estado") == Instalado ]] || stop 'Se requiere una instalación verificada.'
+          check_app
+          timeout 8 "$WINESERVER" -w || stop 'El servidor del laboratorio está ocupado.'
+          echo 'Inicio de la aplicación de laboratorio.'
+          "$WINELOADER" "$APP/Incogniton.exe" >/dev/null 2>&1
+          ENDKIT
+          sha256sum incoming/Kit9003/kit.sh | tee evidence/script.sha256
+          sha256sum -c evidence/Image.sha256
+          grep -qx "CONFIG_ARM64_VA_BITS=$BITS" evidence/kernel.config
+          sudo apt-get install -y --no-install-recommends qemu-system-arm busybox-static e2fsprogs
+          cat > incoming/setup39.sh <<'SETUP'
+          set -euo pipefail
+          export DISPLAY=:77
+          B="$HOME/.incogniton-lab-9003"
+          mkdir -p "$TMPDIR"
+          Xvfb :77 -screen 0 1080x1945x24 -nolisten tcp >"$B-xvfb.log" 2>&1 &
+          sleep 2
+          xwininfo -root >/dev/null
+          cd /incoming/Kit9003
+          bash kit.sh preparar
+          export HOME="$B/home" WINEPREFIX="$B/home/prefix"
+          R="$B/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          export WINELOADER="$R/bin/wine" WINESERVER="$R/bin/wineserver" PATH="$R/bin:$PREFIX/bin"
+          export HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=1
+          export WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all
+          timeout 240s "$WINELOADER" wineboot -i
+          timeout 90s "$WINESERVER" -w
+          cp /incoming/children.exe "$WINEPREFIX/drive_c/children.exe"
+          echo PREPARED
+          SETUP
+          chmod -R a+rX incoming/Kit9003 incoming/children.exe
+          chmod a+r incoming/setup39.sh
+          box=va39-$GITHUB_RUN_ID
+          trap 'docker rm -f "$box" >/dev/null 2>&1 || true' EXIT
+          timeout 640s docker run --name "$box" --network none --platform linux/arm64 --shm-size=512m -v "$PWD/incoming:/incoming:ro" hangover-original-local bash /incoming/setup39.sh | tee evidence/preparation.log
+          mkdir guest-root
+          docker export "$box" | tar --no-same-owner -xf - -C guest-root
+          mkdir -p guest-root/{guest,proc,sys,tmp,dev,out}
+          cp /bin/busybox guest-root/guest/
+          cat > guest-root/guest/init <<'INIT'
+          #!/guest/busybox sh
+          BB=/guest/busybox
+          $BB mount -t devtmpfs devtmpfs /dev
+          $BB mount -t proc proc /proc
+          $BB mount -t sysfs sysfs /sys
+          $BB mkdir -p /dev/pts /dev/shm /out /tmp
+          $BB mount -t devpts devpts /dev/pts
+          $BB mount -t tmpfs -o size=512m tmpfs /dev/shm
+          $BB chmod 1777 /tmp /dev/shm
+          $BB ip link set lo up
+          $BB uname -a
+          $BB zcat /proc/config.gz | $BB grep -E 'ARM64_VA_BITS=|4K_PAGES='
+          $BB chown -R 1000:1000 /data/data/com.termux /out
+          export ANDROID_DATA=/data ANDROID_ROOT=/system HOME=/data/data/com.termux/files/home
+          export PREFIX=/data/data/com.termux/files/usr LANG=en_US.UTF-8 TZ=UTC TERM=xterm
+          export PATH="$PREFIX/bin" TMPDIR="$PREFIX/tmp"
+          cd "$HOME" || $BB poweroff -f
+          echo START_NONROOT
+          /guest/drop
+          echo "GUEST_RESULT=$?"
+          $BB sync
+          $BB poweroff -f
+          INIT
+          cat > drop.c <<'DROP'
+          #define _GNU_SOURCE
+          #include <unistd.h>
+          #include <stdio.h>
+          #include <sys/mman.h>
+          #include <errno.h>
+          #include <stdint.h>
+          #include <grp.h>
+          int main(void) {
+           if(setgroups(0,NULL)||setgid(1000)||setuid(1000)||getuid()!=1000)return 9;
+           for(int k=HIGHBIT;k<=BITCOUNT;k++){
+            void *where=(void *)(1ULL<<k);
+            void *p=mmap(where,4096,PROT_NONE,MAP_FIXED_NOREPLACE|MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+            printf("CHECKBITCOUNT bit=%d success=%d errno=%d uid=%d page=%ld\n",k,p==where,p==MAP_FAILED?errno:0,getuid(),sysconf(_SC_PAGESIZE));fflush(stdout);
+            if(k==HIGHBIT&&p!=where)return 10;
+            if(k==BITCOUNT&&(p!=MAP_FAILED||errno!=ENOMEM))return 11;
+            if(p!=MAP_FAILED)munmap(p,4096);
+           }
+           execl("/data/data/com.termux/files/usr/bin/bash","bash","/guest/test.sh",NULL);
+           perror("guest bash"); return 12;
+          }
+          DROP
+          sed -i "s/BITCOUNT/$BITS/g;s/HIGHBIT/$TOPBIT/g" drop.c
+          gcc -O2 -static drop.c -o guest-root/guest/drop
+          cat > guest-root/guest/test.sh <<'TEST'
+          set -euo pipefail
+          id
+          test "$(id -u)" = 1000
+          export DISPLAY=:78
+          B="$HOME/.incogniton-lab-9003"
+          echo GUEST_TERMUX_OK
+          python -c 'import sys; print(sys.version)'
+          Xvfb :78 -screen 0 1080x1945x24 -nolisten tcp >/out/x.log 2>&1 &
+          for i in $(seq 1 50); do
+            if xwininfo -root >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          xwininfo -root || { tail /out/x.log; exit 22; }
+          echo GUEST_X_OK
+          export HOME="$B/home" WINEPREFIX="$B/home/prefix"
+          R="$B/runtime/data/data/com.termux/files/usr/opt/hangover-wine"
+          export WINELOADER="$R/bin/wine" WINESERVER="$R/bin/wineserver" PATH="$R/bin:$PREFIX/bin"
+          export HODLL64=libarm64ecfex.dll HODLL=libwow64fex.dll HANGOVER_PE_RO_CACHE=1 HANGOVER_VPROT_ZERO_DISCARD=1
+          export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe WINEDEBUG=-all,err+all
+          "$WINELOADER" --version
+          export WINEDLLOVERRIDES='mscoree,mshtml='
+          set +e
+          timeout 880s "$WINELOADER" "$WINEPREFIX/drive_c/children.exe" >/out/children.log 2>&1
+          rc=$?
+          echo "PROBE_EXIT=$rc"
+          grep -E 'DONE |EXIT |REFUSE |STARTFAIL |starting FEX' /out/children.log | head -100
+          exit 0
+          TEST
+          sed -i "s/BITCOUNT/$BITS/g;s/VARNAME/$VARIANT/g" guest-root/guest/test.sh
+          chmod 755 guest-root/guest/{init,test.sh,drop}
+          df -h .
+          truncate -s 14G drive.raw
+          mkfs.ext4 -F -q -d guest-root drive.raw
+          timeout -k 15s 1270s qemu-system-aarch64 -machine virt -cpu cortex-a76 -m 5500 -smp 4 -accel tcg,thread=multi -nographic -nic none -no-reboot -kernel evidence/Image -drive if=none,file=drive.raw,format=raw,id=d0 -device virtio-blk-device,drive=d0 -device virtio-rng-device -append 'console=ttyAMA0 earlycon=pl011,0x9000000 panic=2 root=/dev/vda rw init=/guest/init' 2>&1 | tee evidence/serial.log
+          grep -q 'GUEST_RESULT=0' evidence/serial.log
+          debugfs -R 'cat /out/children.log' drive.raw > evidence/children.log
+          grep -q 'PROBE_EXIT=0' evidence/serial.log
+          test "$(grep -c '^EXIT ' evidence/children.log)" = 12
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: childvm-9003-${{ matrix.variant }}
+          path: |
+            evidence/serial.log
+            evidence/script.sha256
+            evidence/children.c
+            evidence/Image.sha256
+            evidence/probe.sha256
+            evidence/preparation.log
+
+
