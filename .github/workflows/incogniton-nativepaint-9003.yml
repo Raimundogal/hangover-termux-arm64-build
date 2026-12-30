@@ -62,8 +62,8 @@ jobs:
 
           for mode in ('tab','app'):
               url=Path('check.html').resolve().as_uri()
-              with tempfile.TemporaryDirectory() as d, tempfile.TemporaryFile() as logs:
-                  proc=subprocess.Popen(['google-chrome','--no-first-run','--no-default-browser-check','--disable-gpu','--disable-background-networking','--enable-logging=stderr','--v=1','--user-data-dir='+d,('--app=' if mode=='app' else '')+url],stdout=logs,stderr=logs)
+              with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryFile() as logs:
+                  proc=subprocess.Popen(['google-chrome','--no-first-run','--no-default-browser-check','--disable-gpu','--disable-background-networking','--enable-logging=stderr','--v=1','--user-data-dir='+tmpdir,('--app=' if mode=='app' else '')+url],stdout=logs,stderr=logs)
                   try:
                       colors=set()
                       for i in range(60):
