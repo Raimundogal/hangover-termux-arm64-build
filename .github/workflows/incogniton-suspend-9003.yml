@@ -1,0 +1,776 @@
+name: Hangover 11.16 ARM64 dispatcher suspension 9004 laboratory build
+on:
+  push:
+    branches:
+      - hangover-11.16-f322-egl
+    paths:
+      - '.github/workflows/incogniton-suspend-9003.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hangover-suspend-9004-build
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+      TERMUX_COMMIT: 737ee7771f3e85983cd8a5c04c594841955f842c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Prepare official Termux source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git init termux-packages
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TERMUX_COMMIT"
+          git -C termux-packages checkout --detach FETCH_HEAD
+          test "$(git -C termux-packages rev-parse HEAD)" = "$TERMUX_COMMIT"
+          cp -a recipe/. termux-packages/x11-packages/hangover-wine/
+          cat > termux-packages/x11-packages/hangover-wine/9000-pe-ro-cache.patch <<'PATCH_EOF'
+          --- a/server/mapping.c
+          +++ b/server/mapping.c
+          @@ -75,7 +75,9 @@
+               struct object   obj;             /* object header */
+               struct fd      *fd;              /* file descriptor of the mapped PE file */
+               struct file    *file;            /* temp file holding the shared data */
+          -    struct list     entry;           /* entry in global shared maps list */
+          +    struct list     entry;           /* entry in global shared maps list */
+          +    int             readonly_cache;  /* opt-in private COW image backing */
+          +    struct stat     source_stat;     /* identity/version of cached original */
+           };
+           
+           static void shared_map_dump( struct object *obj, int verbose );
+          @@ -465,7 +467,7 @@
+               struct shared_map *ptr;
+           
+               LIST_FOR_EACH_ENTRY( ptr, &shared_map_list, struct shared_map, entry )
+          -        if (is_same_file_fd( ptr->fd, fd ))
+          +        if (!ptr->readonly_cache && is_same_file_fd( ptr->fd, fd ))
+                       return (struct shared_map *)grab_object( ptr );
+               return NULL;
+           }
+          @@ -576,7 +578,136 @@
+               return 0;
+           }
+           
+          -/* allocate and fill the temp file for a shared PE image mapping */
+          +/* Experimental, opt-in, read-only backing for large unaligned PE sections.
+          + * Reuse wineserver's view lifetime tracking, never expose a writable backing
+          + * handle, and fall back to the original loader whenever this is unavailable. */
+          +#ifdef __linux__
+          +static int ro_cache_section( const IMAGE_SECTION_HEADER *sec, size_t map_size, off_t file_start )
+          +{
+          +    return (!memcmp( sec->Name, ".text\0\0", 8 ) || !memcmp( sec->Name, ".rdata\0", 8 )) &&
+          +           (sec->Characteristics & IMAGE_SCN_MEM_READ) &&
+          +           !(sec->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) &&
+          +           !(sec->VirtualAddress & page_mask) && (file_start & page_mask) &&
+          +           map_size >= 1024 * 1024;
+          +}
+          +
+          +static int same_ro_cache_source( const struct stat *a, const struct stat *b )
+          +{
+          +    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+          +           a->st_size == b->st_size &&
+          +           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+          +           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+          +}
+          +
+          +static void build_readonly_pe_cache( struct mapping *mapping, size_t align_mask, int fd,
+          +                                    IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+          +{
+          +    const char *enable = getenv( "HANGOVER_PE_RO_CACHE" );
+          +    struct shared_map *shared;
+          +    struct stat source, after, backing;
+          +    struct file *file;
+          +    unsigned int i, count = 0, selected[2], saved_error = get_error();
+          +    size_t map_size, file_size, cache_size = 0;
+          +    off_t read_pos;
+          +    int rw = -1, ro = -1;
+          +    char path[64], *buffer = NULL;
+          +    void *test;
+          +
+          +    if (!enable || strcmp( enable, "1" ) || host_page_mask != page_mask || align_mask != page_mask ||
+          +        mapping->image.machine != IMAGE_FILE_MACHINE_AMD64 ||
+          +        !(mapping->image.image_charact & IMAGE_FILE_DLL) ||
+          +        (mapping->image.image_flags & IMAGE_FLAGS_ImageMappedFlat) ||
+          +        fstat( fd, &source ) || source.st_size <= 0) return;
+          +
+          +    for (i = 0; i < nb_sec; i++)
+          +    {
+          +        get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+          +        if (!ro_cache_section( &sec[i], map_size, read_pos )) continue;
+          +        if (count == 2 || !file_size || read_pos < 0 ||
+          +            (file_pos_t)read_pos + file_size > (file_pos_t)source.st_size ||
+          +            (mem_size_t)sec[i].VirtualAddress + map_size > mapping->image.map_size) return;
+          +        selected[count++] = i;
+          +        if ((mem_size_t)sec[i].VirtualAddress + map_size > cache_size)
+          +            cache_size = sec[i].VirtualAddress + map_size;
+          +    }
+          +    if (count != 2 || cache_size > 512 * 1024 * 1024) return;
+          +
+          +    /* Only these two non-overlapping sections are admitted. */
+          +    if (!memcmp( sec[selected[0]].Name, sec[selected[1]].Name, 8 )) return;
+          +    get_section_sizes( &sec[selected[0]], align_mask, &map_size, &read_pos, &file_size );
+          +    if (sec[selected[0]].VirtualAddress + map_size > sec[selected[1]].VirtualAddress) return;
+          +
+          +    LIST_FOR_EACH_ENTRY( shared, &shared_map_list, struct shared_map, entry )
+          +    {
+          +        if (shared->readonly_cache && is_same_file_fd( shared->fd, mapping->fd ) &&
+          +            same_ro_cache_source( &shared->source_stat, &source ))
+          +        {
+          +            mapping->shared = (struct shared_map *)grab_object( shared );
+          +            mapping->image.image_flags |= IMAGE_FLAGS_PeReadOnlyCache;
+          +            return;
+          +        }
+          +    }
+          +
+          +    /* A sparse image-sized backing places each cached section at its RVA. */
+          +    if ((rw = create_temp_file( cache_size )) == -1) goto done;
+          +    if (fstat( rw, &backing ) || backing.st_size != cache_size) goto done;
+          +    if (!(buffer = malloc( 1024 * 1024 ))) goto done;
+          +    for (i = 0; i < count; i++)
+          +    {
+          +        IMAGE_SECTION_HEADER *s = &sec[selected[i]];
+          +        size_t left;
+          +        off_t write_pos = s->VirtualAddress;
+          +        get_section_sizes( s, align_mask, &map_size, &read_pos, &file_size );
+          +        left = file_size;
+          +        while (left)
+          +        {
+          +            size_t chunk = min( left, 1024 * 1024 );
+          +            ssize_t n = pread( fd, buffer, chunk, read_pos );
+          +            if (n <= 0 || pwrite( rw, buffer, n, write_pos ) != n) goto done;
+          +            read_pos += n;
+          +            write_pos += n;
+          +            left -= n;
+          +        }
+          +    }
+          +    if (fstat( fd, &after ) || !same_ro_cache_source( &source, &after )) goto done;
+          +
+          +    /* Reopen the unlinked backing read-only; close the only write descriptor. */
+          +    if (fchmod( rw, 0400 )) goto done;
+          +    snprintf( path, sizeof(path), "/proc/self/fd/%d", rw );
+          +    if ((ro = open( path, O_RDONLY | O_CLOEXEC )) == -1) goto done;
+          +    close( rw );
+          +    rw = -1;
+          +    /* Do not attempt to bypass a noexec filesystem or OS policy. */
+          +    test = mmap( NULL, page_mask + 1, PROT_READ | PROT_EXEC, MAP_PRIVATE, ro,
+          +                 sec[selected[0]].VirtualAddress );
+          +    if (test == MAP_FAILED) goto done;
+          +    munmap( test, page_mask + 1 );
+          +
+          +    file = create_file_for_fd( ro, FILE_GENERIC_READ, 0 );
+          +    ro = -1; /* create_file_for_fd consumes the descriptor even on error */
+          +    if (!file) goto done;
+          +    if (!(shared = alloc_object( &shared_map_ops )))
+          +    {
+          +        release_object( file );
+          +        goto done;
+          +    }
+          +    shared->fd = (struct fd *)grab_object( mapping->fd );
+          +    shared->file = file;
+          +    shared->readonly_cache = 1;
+          +    shared->source_stat = source;
+          +    list_add_head( &shared_map_list, &shared->entry );
+          +    mapping->shared = shared;
+          +    mapping->image.image_flags |= IMAGE_FLAGS_PeReadOnlyCache;
+          +
+          +done:
+          +    if (rw != -1) close( rw );
+          +    if (ro != -1) close( ro );
+          +    free( buffer );
+          +    set_error( saved_error );
+          +}
+          +#endif
+          +
+          +/* allocate and fill the temp file for a shared PE image mapping */
+           static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd,
+                                            IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+           {
+          @@ -603,7 +734,13 @@
+                       total_size += map_size;
+                   }
+               }
+          -    if (!total_size) return 1;  /* nothing to do */
+          +    if (!total_size)
+          +    {
+          +#ifdef __linux__
+          +        build_readonly_pe_cache( mapping, align_mask, fd, sec, nb_sec );
+          +#endif
+          +        return 1;
+          +    }
+           
+               if ((mapping->shared = get_shared_file( mapping->fd ))) return 1;
+           
+          @@ -643,8 +780,10 @@
+           
+               if (!(shared = alloc_object( &shared_map_ops ))) goto error;
+               shared->fd = (struct fd *)grab_object( mapping->fd );
+          -    shared->file = file;
+          -    list_add_head( &shared_map_list, &shared->entry );
+          +    shared->file = file;
+          +    shared->readonly_cache = 0;
+          +    memset( &shared->source_stat, 0, sizeof(shared->source_stat) );
+          +    list_add_head( &shared_map_list, &shared->entry );
+               mapping->shared = shared;
+               free( buffer );
+               return 1;
+          @@ -1582,7 +1721,7 @@
+           
+               if (mapping->shared)
+                   reply->shared_file = alloc_handle( current->process, mapping->shared->file,
+          -                                           GENERIC_READ|GENERIC_WRITE, 0 );
+          +                                           mapping->shared->readonly_cache ? GENERIC_READ : GENERIC_READ|GENERIC_WRITE, 0 );
+               release_object( mapping );
+           }
+           
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -3172,8 +3172,22 @@
+                   /* Note: if the section is not aligned properly map_file_into_view will magically
+                    *       fall back to read(), so we don't need to check anything here.
+                    */
+          -        end = file_start + file_size;
+          -        if (sec[i].PointerToRawData >= st.st_size ||
+          +        end = file_start + file_size;
+          +        if ((image_info->image_flags & IMAGE_FLAGS_PeReadOnlyCache) && shared_fd >= 0 &&
+          +            host_page_mask == page_mask && align_mask == page_mask &&
+          +            (!memcmp( sec[i].Name, ".text\0\0", 8 ) || !memcmp( sec[i].Name, ".rdata\0", 8 )) &&
+          +            (sec[i].Characteristics & IMAGE_SCN_MEM_READ) &&
+          +            !(sec[i].Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) &&
+          +            !(sec[i].VirtualAddress & page_mask) && (file_start & page_mask) && map_size >= 1024 * 1024 &&
+          +            sec[i].PointerToRawData < st.st_size && end >= file_start && end <= st.st_size &&
+          +            mmap( ptr + sec[i].VirtualAddress, map_size, PROT_READ | PROT_WRITE,
+          +                  MAP_FIXED | MAP_PRIVATE, shared_fd, sec[i].VirtualAddress ) != MAP_FAILED)
+          +        {
+          +            TRACE_(module)( "PE_RO_CACHE mapped %.8s at %p size %lx\n", sec[i].Name,
+          +                            ptr + sec[i].VirtualAddress, map_size );
+          +            continue;  /* aligned backing is already zero-padded */
+          +        }
+          +        if (sec[i].PointerToRawData >= st.st_size ||
+                       end > ((st.st_size + sector_align) & ~sector_align) ||
+                       end < file_start ||
+                       map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+          @@ -3417,7 +3431,9 @@
+                   return status;
+           
+               if (pe_mapping->shared_file &&
+          -        ((status = server_get_unix_fd( pe_mapping->shared_file, FILE_READ_DATA|FILE_WRITE_DATA,
+          +        ((status = server_get_unix_fd( pe_mapping->shared_file,
+          +                                       (pe_mapping->image.image_flags & IMAGE_FLAGS_PeReadOnlyCache) ?
+          +                                       FILE_READ_DATA : FILE_READ_DATA|FILE_WRITE_DATA,
+                                                  &shared_fd, &shared_needs_close, NULL, NULL ))))
+               {
+                   if (needs_close) close( unix_fd );
+          --- a/server/protocol.def
+          +++ b/server/protocol.def
+          @@ -888,7 +888,8 @@
+           #define IMAGE_FLAGS_ImageDynamicallyRelocated 0x04
+           #define IMAGE_FLAGS_ImageMappedFlat           0x08
+           #define IMAGE_FLAGS_BaseBelow4gb              0x10
+          -#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_PeReadOnlyCache           0x40
+           
+           struct rawinput_device
+           {
+          --- a/include/wine/server_protocol.h
+          +++ b/include/wine/server_protocol.h
+          @@ -872,7 +872,8 @@
+           #define IMAGE_FLAGS_ImageDynamicallyRelocated 0x04
+           #define IMAGE_FLAGS_ImageMappedFlat           0x08
+           #define IMAGE_FLAGS_BaseBelow4gb              0x10
+          -#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_ComPlusPrefer32bit        0x20
+          +#define IMAGE_FLAGS_PeReadOnlyCache           0x40
+           
+           struct rawinput_device
+           {
+          PATCH_EOF
+          cat > termux-packages/x11-packages/hangover-wine/9001-signal-fault-diagnostics.patch <<'DIAG_PATCH_EOF'
+          --- a/dlls/ntdll/unix/signal_arm64.c
+          +++ b/dlls/ntdll/unix/signal_arm64.c
+          @@ -1147,9 +1147,16 @@
+               rec.NumberParameters = 2;
+           
+               if (!virtual_handle_fault( data, &rec, (void *)SP_sig(sigcontext) )) return;
+          -    if (handle_syscall_fault( data, sigcontext, &rec )) return;
+          -
+          -    save_context( &context, sigcontext );
+          +    if (handle_syscall_fault( data, sigcontext, &rec )) return;
+          +
+          +    /* Diagnostic only: this branch is reached for an unhandled fault on the signal stack. */
+          +    if (is_inside_signal_stack( data, (void *)SP_sig(sigcontext) ))
+          +        ERR( "INC_SIGNAL_DIAG pid=%d signal=%d si_code=%d esr=%016lx pc=%p lr=%p sp=%p fault=%p access=%lu\n",
+          +             (int)getpid(), signal, siginfo->si_code, (unsigned long)esr,
+          +             (void *)PC_sig(sigcontext), (void *)LR_sig(sigcontext), (void *)SP_sig(sigcontext),
+          +             siginfo->si_addr, (unsigned long)rec.ExceptionInformation[0] );
+          +
+          +    save_context( &context, sigcontext );
+               setup_raise_exception( data, sigcontext, &rec, &context );
+           }
+           
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -4676,7 +4676,13 @@
+               {
+                   if (is_inside_signal_stack( data, stack ))
+                   {
+          -            ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+          +            ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+          +            ERR( "INC_NESTED_DIAG pid=%d code=%08x flags=%08x nparams=%u pc=%p sp=%p info0=%lx info1=%lx info2=%lx\n",
+          +                 (int)getpid(), (unsigned int)rec->ExceptionCode, (unsigned int)rec->ExceptionFlags,
+          +                 (unsigned int)rec->NumberParameters, rec->ExceptionAddress, stack,
+          +                 rec->NumberParameters > 0 ? (unsigned long)rec->ExceptionInformation[0] : 0UL,
+          +                 rec->NumberParameters > 1 ? (unsigned long)rec->ExceptionInformation[1] : 0UL,
+          +                 rec->NumberParameters > 2 ? (unsigned long)rec->ExceptionInformation[2] : 0UL );
+                       abort_thread(1);
+                   }
+                   WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
+          DIAG_PATCH_EOF
+          cat > termux-packages/x11-packages/hangover-wine/9002-ec-range-guard.patch <<'EC_PATCH_EOF'
+          --- a/dlls/ntdll/unix/signal_arm64.c
+          +++ b/dlls/ntdll/unix/signal_arm64.c
+          @@ -426,7 +426,7 @@
+                   frame->cpsr  = context->Cpsr;
+                   if (is_arm64ec())
+                   {
+          -            if (!is_ec_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
+          +            if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
+                       else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
+                   }
+               }
+          @@ -1403,7 +1403,7 @@
+                   save_context( &context, sigcontext );
+                   context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+                   wait_suspend( &context );
+          -        if (is_arm64ec() && !is_ec_code( context.Pc ))
+          +        if (is_emulated_code( context.Pc ))
+                   {
+                       CONTEXT *user_context = (CONTEXT *)((context.Sp - sizeof(CONTEXT)) & ~15);
+           
+          @@ -1433,7 +1433,7 @@
+               if (!is_inside_syscall( data, SP_sig(sigcontext) )) return;
+               if (!frame) return;
+           
+          -    if (is_arm64ec() && !is_ec_code( frame->pc ))
+          +    if (is_emulated_code( frame->pc ))
+               {
+                   CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+           
+          --- a/dlls/ntdll/unix/unix_private.h
+          +++ b/dlls/ntdll/unix/unix_private.h
+          @@ -478,7 +478,9 @@
+                       (char *)sp <= (char *)get_syscall_frame( data ));
+           }
+           
+          -static inline BOOL is_ec_code( ULONG_PTR ptr )
+          +extern BOOL is_emulated_code( ULONG_PTR ptr );
+          +
+          +static inline BOOL is_ec_code( ULONG_PTR ptr )
+           {
+               const UINT64 *map = (const UINT64 *)peb->EcCodeBitMap;
+               ULONG_PTR page = ptr / page_size;
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -2798,7 +2798,24 @@
+           #ifdef __aarch64__
+           
+           /***********************************************************************
+          - *           alloc_arm64ec_map
+          + *           is_emulated_code
+          + */
+          +BOOL is_emulated_code( ULONG_PTR ptr )
+          +{
+          +    if (!is_arm64ec()) return FALSE;
+          +    if (ptr >= (ULONG_PTR)user_space_limit)
+          +    {
+          +        /* Native Unix addresses are outside the Windows EC bitmap. */
+          +        WARN( "INC_EC_RANGE_GUARD pid=%d pc=%p limit=%p map=%p\n",
+          +              (int)getpid(), (void *)ptr, user_space_limit, peb->EcCodeBitMap );
+          +        return FALSE;
+          +    }
+          +    return !is_ec_code( ptr );
+          +}
+          +
+          +
+          +/***********************************************************************
+          + *           alloc_arm64ec_map
+            */
+           static void alloc_arm64ec_map(void)
+           {
+          EC_PATCH_EOF
+          cat > termux-packages/x11-packages/hangover-wine/9003-vprot-zero-discard.patch <<'VPROT_PATCH_EOF'
+          --- a/dlls/ntdll/unix/virtual.c
+          +++ b/dlls/ntdll/unix/virtual.c
+          @@ -225,6 +225,7 @@
+           static const size_t pages_vprot_mask = (1 << 20) - 1;
+           static size_t pages_vprot_size;
+           static BYTE **pages_vprot;
+          +static BOOL inc_vprot_diag, inc_vprot_zero_discard;
+           #else  /* on 32-bit we use a simple array with one byte per page */
+           static BYTE *pages_vprot;
+           #endif
+          @@ -1178,6 +1179,28 @@
+               return size;
+           }
+           
+          +#ifdef _WIN64
+          +/* Experimental opt-in: zero a complete, private anonymous vprot leaf without
+          + * making its zero-filled host pages resident. Never discard a partial leaf. */
+          +static void fill_vprot_bytes( BYTE *ptr, BYTE vprot, size_t size )
+          +{
+          +    BOOL full = size == pages_vprot_mask + 1;
+          +    BOOL discarded = FALSE;
+          +    int saved_errno = errno;
+          +
+          +#if defined(__linux__) && defined(MADV_DONTNEED)
+          +    if (full && !vprot && inc_vprot_zero_discard &&
+          +        !((ULONG_PTR)ptr & host_page_mask) && !(size & host_page_mask))
+          +        discarded = !madvise( ptr, size, MADV_DONTNEED );
+          +#endif
+          +    if (!discarded) memset( ptr, vprot, size );
+          +    if (full && inc_vprot_diag)
+          +        WARN( "INC_VPROT_FILL pid=%d ptr=%p bytes=%lx value=%02x discarded=%d\n",
+          +              (int)getpid(), ptr, (unsigned long)size, (unsigned int)vprot, discarded );
+          +    errno = saved_errno;
+          +}
+          +#endif
+          +
+           /***********************************************************************
+            *           set_page_vprot
+            *
+          @@ -1192,10 +1215,10 @@
+               while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+               {
+                   size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+          -        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
+          +        fill_vprot_bytes( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
+                   idx += dir_size;
+               }
+          -    memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
+          +    fill_vprot_bytes( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
+           #else
+               memset( pages_vprot + idx, vprot, end - idx );
+           #endif
+          @@ -1271,6 +1294,9 @@
+                       return FALSE;
+                   }
+                   pages_vprot[i] = ptr;
+          +        if (inc_vprot_diag)
+          +            WARN( "INC_VPROT_LEAF pid=%d index=%lx ptr=%p bytes=%lx\n",
+          +                  (int)getpid(), (unsigned long)i, ptr, (unsigned long)(pages_vprot_mask + 1) );
+               }
+           #endif
+               return TRUE;
+          @@ -3665,6 +3691,13 @@
+               int i;
+               pthread_mutexattr_t attr;
+           
+          +#ifdef _WIN64
+          +    const char *diag = getenv( "HANGOVER_VPROT_DIAG" );
+          +    const char *discard = getenv( "HANGOVER_VPROT_ZERO_DISCARD" );
+          +    inc_vprot_diag = diag && !strcmp( diag, "1" );
+          +    inc_vprot_zero_discard = discard && !strcmp( discard, "1" );
+          +#endif
+          +
+               pthread_mutexattr_init( &attr );
+               pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+               pthread_mutex_init( &virtual_mutex, &attr );
+          VPROT_PATCH_EOF
+          cp termux-packages/x11-packages/hangover-wine/9003-vprot-zero-discard.patch evidence/
+          sha256sum evidence/9003-vprot-zero-discard.patch | tee evidence/vprot-patch.sha256
+          cp termux-packages/x11-packages/hangover-wine/9002-ec-range-guard.patch evidence/
+          sha256sum evidence/9002-ec-range-guard.patch | tee evidence/ec-range-patch.sha256
+          cp termux-packages/x11-packages/hangover-wine/9001-signal-fault-diagnostics.patch evidence/
+          sha256sum evidence/9001-signal-fault-diagnostics.patch | tee evidence/signal-patch.sha256
+          cp termux-packages/x11-packages/hangover-wine/9000-pe-ro-cache.patch evidence/
+          sha256sum evidence/9000-pe-ro-cache.patch | tee evidence/patch.sha256
+          # Wine upstream 6ddac4544f02eddc2246da61cec72ad0b0aa6b88 + fc2ba3ffce74fb852439ca97d07ba0ee3ca01e72
+          cat > evidence/9004-suspend.patch <<'ENDPATCH'
+          --- a/dlls/ntdll/unix/signal_arm64.c
+          +++ b/dlls/ntdll/unix/signal_arm64.c
+          @@ -263,21 +263,23 @@
+            *
+            * Set the FPU context from a sigcontext.
+            */
+          -static void save_fpu( CONTEXT *context, const ucontext_t *sigcontext )
+          +static BOOL save_fpu( NEON128 vregs[32], ULONG *fpcr, ULONG *fpsr, const ucontext_t *sigcontext )
+           {
+           #ifdef linux
+               struct fpsimd_context *fp = get_fpsimd_context( sigcontext );
+           
+          -    if (!fp) return;
+          -    context->ContextFlags |= CONTEXT_FLOATING_POINT;
+          -    context->Fpcr = fp->fpcr;
+          -    context->Fpsr = fp->fpsr;
+          -    memcpy( context->V, fp->vregs, sizeof(context->V) );
+          +    if (!fp) return FALSE;
+          +    *fpcr = fp->fpcr;
+          +    *fpsr = fp->fpsr;
+          +    memcpy( vregs, fp->vregs, 32 * sizeof(*vregs) );
+          +    return TRUE;
+           #elif defined(__APPLE__)
+          -    context->ContextFlags |= CONTEXT_FLOATING_POINT;
+          -    context->Fpcr = sigcontext->uc_mcontext->__ns.__fpcr;
+          -    context->Fpsr = sigcontext->uc_mcontext->__ns.__fpsr;
+          -    memcpy( context->V, sigcontext->uc_mcontext->__ns.__v, sizeof(context->V) );
+          +    *fpcr = sigcontext->uc_mcontext->__ns.__fpcr;
+          +    *fpsr = sigcontext->uc_mcontext->__ns.__fpsr;
+          +    memcpy( vregs, sigcontext->uc_mcontext->__ns.__v, 32 * sizeof(*vregs) );
+          +    return TRUE;
+          +#else
+          +    return FALSE;
+           #endif
+           }
+           
+          @@ -320,7 +322,8 @@
+               context->Pc   = PC_sig(sigcontext);     /* Program Counter */
+               context->Cpsr = PSTATE_sig(sigcontext); /* Current State Register */
+               for (i = 0; i <= 28; i++) context->X[i] = REGn_sig( i, sigcontext );
+          -    save_fpu( context, sigcontext );
+          +    if (save_fpu( context->V, &context->Fpcr, &context->Fpsr, sigcontext ))
+          +        context->ContextFlags |= CONTEXT_FLOATING_POINT;
+           }
+           
+           
+          @@ -1371,6 +1374,31 @@
+           }
+           
+           
+          +/***********************************************************************
+          + *           save_syscall_entry_frame
+          + *
+          + * Save the syscall frame from the syscall dispatcher entry context.
+          + */
+          +static void save_syscall_entry_frame( ucontext_t *sigcontext )
+          +{
+          +    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
+          +    unsigned int i;
+          +
+          +    for (i = 18; i < 29; i++) frame->x[i] = REGn_sig( i, sigcontext );
+          +    frame->fp = FP_sig( sigcontext );
+          +    frame->lr = REGn_sig( 9, sigcontext );
+          +    frame->sp = SP_sig(sigcontext);
+          +    frame->pc = LR_sig(sigcontext);
+          +    frame->cpsr = PSTATE_sig(sigcontext);
+          +    frame->restore_flags = 0;
+          +    frame->syscall_id = REGn_sig( 8, sigcontext );
+          +    save_fpu( frame->v, &frame->fpcr, &frame->fpsr, sigcontext );
+          +
+          +    REGn_sig( 11, sigcontext ) = frame->sp;
+          +    SP_sig(sigcontext) = (ULONG_PTR)frame;
+          +}
+          +
+          +
+           /**********************************************************************
+            *		usr1_handler
+            *
+          @@ -1383,6 +1411,32 @@
+               CHPE_V2_CPU_AREA_INFO *chpe;
+               CONTEXT context;
+           
+          +    extern const ULONG_PTR __wine_syscall_dispatcher_kernel_stack_ptr;
+          +    extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
+          +    extern const ULONG_PTR __wine_unix_call_dispatcher_kernel_stack_ptr;
+          +    extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
+          +
+          +    /* if we're in a syscall dispatcher, but not yet on the syscall stack, construct
+          +     * the frame now from the signal context. */
+          +    if ((ULONG_PTR)__wine_syscall_dispatcher <= PC_sig(sigcontext) &&
+          +        PC_sig(sigcontext) < __wine_syscall_dispatcher_kernel_stack_ptr)
+          +    {
+          +        save_syscall_entry_frame( sigcontext );
+          +        PC_sig(sigcontext) = __wine_syscall_dispatcher_kernel_stack_ptr;
+          +    }
+          +    else if ((ULONG_PTR)__wine_unix_call_dispatcher <= PC_sig(sigcontext) &&
+          +        PC_sig(sigcontext) < __wine_unix_call_dispatcher_kernel_stack_ptr)
+          +    {
+          +        save_syscall_entry_frame( sigcontext );
+          +        PC_sig(sigcontext) = __wine_unix_call_dispatcher_kernel_stack_ptr;
+          +    }
+          +    else if (PC_sig(sigcontext) == __wine_syscall_dispatcher_user_stack ||
+          +        PC_sig(sigcontext) == __wine_unix_call_dispatcher_user_stack)
+          +    {
+          +        struct syscall_frame *frame = get_syscall_frame( data );
+          +        PC_sig(sigcontext) = frame->pc;
+          +    }
+          +
+               if (!data->teb)
+               {
+                   server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+          @@ -1670,15 +1724,15 @@
+                              "stp x24, x25, [x10, #0xc0]\n\t"
+                              "stp x26, x27, [x10, #0xd0]\n\t"
+                              "stp x28, x29, [x10, #0xe0]\n\t"
+          -                   "mov x19, sp\n\t"
+          -                   "stp x9, x19, [x10, #0xf0]\n\t"
+          -                   "mrs x9, NZCV\n\t"
+          -                   "stp x30, x9, [x10, #0x100]\n\t"
+          +                   "mov x11, sp\n\t"
+          +                   "stp x9, x11, [x10, #0xf0]\n\t"
+          +                   "mrs x12, NZCV\n\t"
+          +                   "stp x30, x12, [x10, #0x100]\n\t"
+                              "str w8, [x10, #0x120]\n\t"
+          -                   "mrs x9, FPCR\n\t"
+          -                   "str w9, [x10, #0x128]\n\t"
+          -                   "mrs x9, FPSR\n\t"
+          -                   "str w9, [x10, #0x12c]\n\t"
+          +                   "mrs x12, FPCR\n\t"
+          +                   "str w12, [x10, #0x128]\n\t"
+          +                   "mrs x12, FPSR\n\t"
+          +                   "str w12, [x10, #0x12c]\n\t"
+                              "stp q0,  q1,  [x10, #0x130]\n\t"
+                              "stp q2,  q3,  [x10, #0x150]\n\t"
+                              "stp q4,  q5,  [x10, #0x170]\n\t"
+          @@ -1695,11 +1749,10 @@
+                              "stp q26, q27, [x10, #0x2d0]\n\t"
+                              "stp q28, q29, [x10, #0x2f0]\n\t"
+                              "stp q30, q31, [x10, #0x310]\n\t"
+          -                   "mov x22, x10\n\t"
+                              /* switch to kernel stack */
+                              "mov sp, x10\n\t"
+                              /* we're now on the kernel stack, stitch unwind info with previous frame */
+          -                   __ASM_CFI_CFA_IS_AT2(x22, 0x98, 0x02) /* frame->syscall_cfa */
+          +                   __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
+                              __ASM_CFI(".cfi_offset 29, -0xc0\n\t")
+                              __ASM_CFI(".cfi_offset 30, -0xb8\n\t")
+                              __ASM_CFI(".cfi_offset 19, -0xb0\n\t")
+          @@ -1712,6 +1765,9 @@
+                              __ASM_CFI(".cfi_offset 26, -0x78\n\t")
+                              __ASM_CFI(".cfi_offset 27, -0x70\n\t")
+                              __ASM_CFI(".cfi_offset 28, -0x68\n\t")
+          +                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") ":\n\t"
+          +                   "mov x22, sp\n\t"
+          +                   __ASM_CFI_CFA_IS_AT2(x22, 0x98, 0x02) /* frame->syscall_cfa */
+                              "and x20, x8, #0xfff\n\t"    /* syscall number */
+                              "ubfx x21, x8, #12, #2\n\t"  /* syscall table number */
+                              "ldr x16, [x18, #0x370]\n\t" /* thread_data->syscall_table */
+          @@ -1727,7 +1783,7 @@
+                              "tbz x9, #3, 1f\n\t"
+                              "sub sp, sp, #8\n"
+                              "1:\tsub x9, x9, #8\n\t"
+          -                   "ldr x10, [x19, x9]\n\t"
+          +                   "ldr x10, [x11, x9]\n\t"
+                              "str x10, [sp, x9]\n\t"
+                              "cbnz x9, 1b\n"
+                              "2:\tldr x16, [x21]\n\t"     /* table->ServiceTable */
+          @@ -1788,6 +1844,7 @@
+                              "ldp x30, x17, [sp, #0xf0]\n\t"
+                              /* switch to user stack */
+                              "mov sp, x17\n\t"
+          +                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") ":\n\t"
+                              "ret x16\n"
+           
+                              __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
+          @@ -1846,11 +1903,10 @@
+                              "stp x30, x9, [x10, #0xf0]\n\t"
+                              "mrs x9, NZCV\n\t"
+                              "stp x30, x9, [x10, #0x100]\n\t"
+          -                   "mov x19, x10\n\t"
+                              /* switch to kernel stack */
+                              "mov sp, x10\n\t"
+                              /* we're now on the kernel stack, stitch unwind info with previous frame */
+          -                   __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02) /* frame->syscall_cfa */
+          +                   __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
+                              __ASM_CFI(".cfi_offset 29, -0xc0\n\t")
+                              __ASM_CFI(".cfi_offset 30, -0xb8\n\t")
+                              __ASM_CFI(".cfi_offset 19, -0xb0\n\t")
+          @@ -1863,6 +1919,9 @@
+                              __ASM_CFI(".cfi_offset 26, -0x78\n\t")
+                              __ASM_CFI(".cfi_offset 27, -0x70\n\t")
+                              __ASM_CFI(".cfi_offset 28, -0x68\n\t")
+          +                   __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_kernel_stack") ":\n\t"
+          +                   "mov x19, sp\n\t"
+          +                   __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02) /* frame->syscall_cfa */
+                              "ldr x16, [x0, x1, lsl 3]\n\t"
+                              "mov x0, x2\n\t"             /* args */
+                              "blr x16\n\t"
+          @@ -1873,6 +1932,17 @@
+                              "ldp x16, x17, [sp, #0xf8]\n\t"
+                              /* switch to user stack */
+                              "mov sp, x16\n\t"
+          +                   __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_user_stack") ":\n\t"
+                              "ret x17" )
+           
+          +__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_kernel_stack_ptr"),
+          +                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") )
+          +__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_user_stack"),
+          +                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") )
+          +
+          +__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_kernel_stack_ptr"),
+          +                      __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_kernel_stack") )
+          +__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_user_stack"),
+          +                      __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_user_stack") )
+          +
+           #endif  /* __aarch64__ */
+          ENDPATCH
+          cp evidence/9004-suspend.patch termux-packages/x11-packages/hangover-wine/
+          git -C termux-packages diff -- x11-packages/hangover-wine | tee evidence/recipe.diff
+          bash -n termux-packages/x11-packages/hangover-wine/build.sh
+          df -h .
+      - name: Make room in disposable hosted runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h .
+          if [ "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -lt 26 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+      - name: Build with official Termux container
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd termux-packages
+          docker pull "$TERMUX_BUILDER_IMAGE_NAME" 2>&1 | tee ../evidence/image.log || exit 1
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -i -j4 --library bionic hangover-wine 2>&1 | tee ../evidence/build.log
+      - name: Verify produced packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./verify-debs.sh termux-packages/output | tee evidence/verify.log
+          # Ensure the experimental source reached both compiled Wine components.
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          for p in termux-packages/output/*.deb; do dpkg-deb -x "$p" "$work"; done
+          runtime="$work/data/data/com.termux/files/usr/opt/hangover-wine"
+          grep -a -F -q 'HANGOVER_PE_RO_CACHE' "$runtime/bin/wineserver"
+          grep -a -F -q 'PE_RO_CACHE mapped' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_SIGNAL_DIAG' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_NESTED_DIAG' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_EC_RANGE_GUARD' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_VPROT_LEAF' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'INC_VPROT_FILL' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          grep -a -F -q 'HANGOVER_VPROT_ZERO_DISCARD' "$runtime/lib/wine/aarch64-unix/ntdll.so"
+          echo 'Experimental server/client binary markers verified' | tee -a evidence/verify.log
+          so="$runtime/lib/wine/aarch64-unix/ntdll.so"
+          readelf -Ws "$so" > evidence/symbols.txt
+          grep -F '__wine_syscall_dispatcher_kernel_stack_ptr' evidence/symbols.txt
+          grep -F '__wine_unix_call_dispatcher_user_stack' evidence/symbols.txt
+          sha256sum "$so" | cut -d' ' -f1 > evidence/so.sha256
+          mkdir -p verified-debs
+          cp termux-packages/output/*.deb verified-debs/
+          (cd verified-debs && sha256sum ./*.deb > SHA256SUMS)
+      - name: Preserve build logs even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-suspend-9004-build-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Preserve statically verified packages
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hangover-suspend-9004-debs-EXPERIMENTAL
+          path: verified-debs/
+          retention-days: 7
+          if-no-files-found: error
